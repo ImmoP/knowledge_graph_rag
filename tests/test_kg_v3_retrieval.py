@@ -11,8 +11,21 @@ DOCS = ("R030", "X001", "X002")
 requires_corpus = pytest.mark.skipif(not kg.corpus_available(), reason=kg.CORPUS_REQUIRED)
 
 
-def build(tmp_path, monkeypatch):
+def seed_corpus(monkeypatch, tmp_path):
+    """Copy the admitted corpus into the test's data dir (it is unpublished, so may be absent)."""
+    for doc in kg.DOCS.values():
+        for key in ("text", "candidates", "views"):
+            rel = doc.get(key)
+            if not rel:
+                continue
+            target = tmp_path / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(kg.data_file(rel).read_bytes())
     monkeypatch.setattr(kg, "DATA_DIR", tmp_path)
+
+
+def build(tmp_path, monkeypatch):
+    seed_corpus(monkeypatch, tmp_path)
     db = kg.connect(tmp_path / "kg.sqlite3")
     for sid in DOCS:
         kg.ingest(db, sid, "2026-12-12T00:00:00+00:00")

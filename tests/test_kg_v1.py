@@ -33,7 +33,7 @@ def test_reingest_is_idempotent(tmp_path):
 @requires_corpus
 def test_every_mention_offset_is_verbatim(tmp_path):
     db = build(tmp_path)
-    texts = {sid: (kg.ROOT / doc["text"]).read_text(encoding="utf-8")
+    texts = {sid: kg.data_file(doc["text"]).read_text(encoding="utf-8")
              for sid, doc in kg.DOCS.items()}
     rows = db.execute("SELECT paper_id, surface, start, end FROM mentions").fetchall()
     assert rows
@@ -44,7 +44,7 @@ def test_every_mention_offset_is_verbatim(tmp_path):
 @requires_corpus
 def test_every_relation_is_cued_between_its_two_mentions(tmp_path):
     db = build(tmp_path)
-    texts = {sid: (kg.ROOT / doc["text"]).read_text(encoding="utf-8")
+    texts = {sid: kg.data_file(doc["text"]).read_text(encoding="utf-8")
              for sid, doc in kg.DOCS.items()}
     cue = dict(kg.CUES)
     rows = db.execute(

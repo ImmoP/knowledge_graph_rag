@@ -126,6 +126,12 @@ class Net:
 
 @pytest.fixture(autouse=True)
 def store(tmp_path, monkeypatch):
+    # The real boundary is read from private registries in the operator's data directory, or
+    # fails closed to "everything protected" when they are absent. Pin a known boundary here so
+    # these tests are deterministic on any checkout; the boundary itself is covered by
+    # test_protected_boundary_is_portable_and_fails_closed.
+    monkeypatch.setattr(kg, "_PROTECTED",
+                        [(frozenset({"2305.14314", "2305.10601"}), True)])
     monkeypatch.setattr(kg, "DATA_DIR", tmp_path)
     monkeypatch.setattr(kg, "_ARXIV_LAST", [0.0])
     monkeypatch.setattr(kg, "ARXIV_MIN_INTERVAL", 0.0)
@@ -274,6 +280,24 @@ def test_a_version_change_is_recorded_not_overwritten(tmp_path, monkeypatch, net
 
 
 # ---------------------------------------------------------------- protected publications
+
+def test_protected_boundary_is_read_from_the_data_dir_not_the_checkout(tmp_path, monkeypatch):
+    """The registries are private and live with the data, so a published checkout must still
+    enforce them — and must refuse everything rather than nothing when they are unreadable."""
+    registry = "REG.json"
+    (tmp_path / registry).write_text(json.dumps({"papers": [{"arxiv_id": "2305.14314"}]}),
+                                     encoding="utf-8")
+    monkeypatch.setattr(kg, "PROTECTED_REGISTRIES", (registry,))
+    monkeypatch.setattr(kg, "_PROTECTED", [])
+    monkeypatch.setattr(kg, "DATA_DIR", tmp_path)
+    assert kg.protected_arxiv_ids() == (frozenset({"2305.14314"}), True)
+    assert kg.is_protected("2305.14314") and not kg.is_protected("2309.06180")
+
+    monkeypatch.setattr(kg, "_PROTECTED", [])
+    monkeypatch.setattr(kg, "DATA_DIR", tmp_path / "absent")
+    assert kg.protected_arxiv_ids() == (frozenset(), False)
+    assert kg.is_protected("2309.06180"), "no registry readable must refuse, not admit"
+
 
 @pytest.mark.skipif(not kg.corpus_available(), reason=kg.CORPUS_REQUIRED)
 def test_holdout_ids_never_enter_the_candidate_set(tmp_path, monkeypatch, net):

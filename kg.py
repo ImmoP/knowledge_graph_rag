@@ -55,8 +55,10 @@ from pathlib import Path
 from urllib.parse import quote, urlencode, urlsplit
 
 ROOT = Path(__file__).resolve().parent
-DB_DEFAULT = "knowledge_graph.sqlite3"
-CONFIG_FILE = Path(os.environ.get("KG_CONFIG_FILE") or ROOT / "kg.local.env")
+# The graph lives beside the data, not in the checkout: one private directory holds the graph,
+# the ingested corpus and the registries, so a command run from anywhere finds the same graph.
+_DB_NAME = "knowledge_graph.sqlite3"
+CONFIG_FILE = Path(os.environ.get("KG_CONFIG_FILE") or ROOT / "kg.local.env").expanduser()
 
 
 def load_local_config(path=CONFIG_FILE, environ=None):
@@ -109,11 +111,27 @@ CORPUS_REQUIRED = ("test needs the admitted development corpus (canonical texts 
                    "extraction baseline), which is not part of this repository")
 
 
+def data_file(rel):
+    """A path relative to the data directory, falling back to the repository root.
+
+    The admitted corpus and the private registries live with the data (`KG_DATA_DIR`), not in
+    this repository, so the same code runs from a published checkout and from the operator's
+    working directory.
+    """
+    rel = Path(rel).expanduser()
+    if rel.is_absolute():
+        return rel
+    for base in (DATA_DIR, ROOT):
+        if (base / rel).exists():
+            return base / rel
+    return ROOT / rel
+
+
 def corpus_available():
     """True when every admitted document's text and extraction artifact is present on disk."""
     for doc in DOCS.values():
         for key in ("text", "candidates", "views"):
-            if key in doc and not (ROOT / doc[key]).exists():
+            if key in doc and not data_file(doc[key]).exists():
                 return False
     return True
 
@@ -156,7 +174,11 @@ WORD_PATTERN = re.compile(r"""(?:https?://[^\s]+|www\.[^\s]+)
 INGESTED_TEXT = "ingested_canonical_text"
 INGESTED_PDF = "ingested_pdfs"
 DOC_EXTRACTION = "GLINER2_LIVE_V1"
-DATA_DIR = Path(os.environ.get("KG_DATA_DIR") or ROOT)   # ingested PDFs and canonical texts
+# expanduser: a shell leaves "~" unexpanded inside an inline assignment such as
+# `KG_DATA_DIR=~/kg-data python3 kg.py ...`, and an unexpanded path would silently miss the
+# private registries the protected-publication boundary reads.
+DATA_DIR = Path(os.environ.get("KG_DATA_DIR") or ROOT).expanduser()
+DB_DEFAULT = os.environ.get("KG_DB") or str(DATA_DIR / _DB_NAME)
 
 
 class ExtractionError(RuntimeError):
@@ -393,13 +415,13 @@ def load_mentions(source_id):
     """Existing extraction output for one paper, as (type, surface, start, end, confidence)."""
     doc = DOCS[source_id]
     if "views" in doc:
-        data = json.loads((ROOT / doc["views"]).read_text(encoding="utf-8"))
+        data = json.loads(data_file(doc["views"]).read_text(encoding="utf-8"))
         if data["document_id"] != source_id:
             raise SystemExit(f"REFUSED:WRONG_VIEW_DOCUMENT:{source_id}:{data['document_id']}")
         return [(r["type"], r["surface"], r["start"], r["end"], None)
                 for r in data["views"]["UNION"]["rows"]]
     out = []
-    with (ROOT / doc["candidates"]).open(encoding="utf-8") as f:
+    with data_file(doc["candidates"]).open(encoding="utf-8") as f:
         for line in f:
             if not line.strip():
                 continue
@@ -1154,7 +1176,7 @@ def _claims_for_text(db, text, limit):
 
 def ingest(db, source_id, now):
     doc = DOCS[source_id]
-    text_path = ROOT / doc["text"]
+    text_path = data_file(doc["text"])
     text = text_path.read_text(encoding="utf-8")
     mentions = non_overlapping(load_mentions(source_id))
     for m in mentions:
@@ -1247,7 +1269,8 @@ def gliner_restore_command():
     if urlsplit(GLINER_ENDPOINT).hostname in ("127.0.0.1", "localhost"):
         venv = Path(os.environ.get("KG_GLINER_PYTHON")
                     or ROOT / ".venv-gliner" / "bin" / "python")
-        steps = [f"  {venv} gliner_server.py &", f"  curl -s {health}"]
+        steps = [f"  {venv} gliner_server.py &", f"  curl -s {health}",
+                 "  (that interpreter: KG_GLINER_PYTHON, default .venv-gliner)"]
     else:
         steps = [f"  start the GLiNER2 server that {GLINER_ENDPOINT} names, then:"
                  f" curl -s {health}",
@@ -1492,25 +1515,36 @@ def _collect_ids(node, out):
 
 
 def protected_arxiv_ids():
-    """Versionless ids of the frozen evaluation/holdout publications, from the registries."""
+    """The frozen evaluation/holdout ids, and whether the registries were found at all.
+
+    The registries are private: they live in the data directory (`KG_DATA_DIR`), not in this
+    repository, so a checkout on its own cannot see them. Returns `(ids, known)`.
+    """
     if not _PROTECTED:
-        ids = set()
+        ids, found = set(), 0
         for rel in PROTECTED_REGISTRIES:
-            path = ROOT / rel
-            if not path.exists():
-                continue      # registry absent: the boundary is whatever remains readable
-            raw = set()
-            _collect_ids(json.loads(path.read_text(encoding="utf-8")), raw)
-            for value in raw:
-                m = ARXIV_ID.search(value)
-                if m:
-                    ids.add(m.group(1))
-        _PROTECTED.append(frozenset(ids))
+            for base in (DATA_DIR, ROOT):
+                path = base / rel
+                if not path.exists():
+                    continue
+                found += 1
+                raw = set()
+                _collect_ids(json.loads(path.read_text(encoding="utf-8")), raw)
+                for value in raw:
+                    m = ARXIV_ID.search(value)
+                    if m:
+                        ids.add(m.group(1))
+                break
+        _PROTECTED.append((frozenset(ids), found > 0))
     return _PROTECTED[0]
 
 
 def is_protected(arxiv_id):
-    return arxiv_id in protected_arxiv_ids()
+    """Refuse the id. With no registry readable the boundary is unknown, so every id is refused:
+    acquiring a holdout publication is worse than deferring a legitimate one until the data
+    directory is pointed at the private registries."""
+    ids, known = protected_arxiv_ids()
+    return arxiv_id in ids if known else True
 
 
 def _arxiv_pause():

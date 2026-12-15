@@ -8,8 +8,9 @@ if [ -f kg.local.env ]; then set -a; . ./kg.local.env; set +a; fi
 python=${KG_PYTHON:-python3}
 command -v "$python" >/dev/null 2>&1 || { echo "REFUSED: $python not found." \
     " Install Python 3.11+ or set KG_PYTHON." >&2; exit 2; }
-[ -f knowledge_graph.sqlite3 ] || { echo "REFUSED: knowledge_graph.sqlite3 not found in $root." \
-    " Restore a backup or create the graph before starting the worker." >&2; exit 2; }
+db=${KG_DATA_DIR:-$root}/knowledge_graph.sqlite3
+[ -f "$db" ] || { echo "REFUSED: no graph at $db." \
+    " Restore a backup, create the graph, or point KG_DATA_DIR at it." >&2; exit 2; }
 if pgrep -f "$root/kg.py claims-run" >/dev/null 2>&1; then
     echo "already running: a claims-run worker is extracting"; exit 0
 fi

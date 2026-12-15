@@ -75,6 +75,14 @@ class Stub:
 @pytest.fixture(autouse=True)
 def store(tmp_path, monkeypatch):
     """Ingested PDFs and canonical texts stay in the test's temp dir, not the repository."""
+    for doc in kg.DOCS.values():
+        for key in ("text", "candidates", "views"):
+            rel = doc.get(key)
+            if not rel:
+                continue
+            target = tmp_path / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(kg.data_file(rel).read_bytes())
     monkeypatch.setattr(kg, "DATA_DIR", tmp_path)
     return tmp_path
 
