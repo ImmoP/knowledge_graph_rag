@@ -29,3 +29,42 @@ tests/_build_graph_tmp/
 # These are regenerated from canonical gold + sample inputs and are NOT committed.
 data/gold_set/difficulty.v1.jsonl
 data/gold_set/difficulty.v1.audit.json
+
+# ---- Knowledge-graph product (kg.py / ui.py) -----------------------
+# The live graph, its backups and the ingested corpus stay on the operator's
+# machine. They are runtime state, not source: each is rebuilt by ingestion.
+knowledge_graph.sqlite3
+kg.local.env
+ingested_pdfs/
+ingested_canonical_text/
+*.sqlite3-journal
+__pycache__/
+.pytest_cache/
+.venv*/
+ollama.lock
+claims-worker.log
+
+# The admitted development corpus and the frozen extraction baseline the KG
+# tests read (canonical texts, GLiNER candidate rows, weak-label views). Held
+# under the authors' copyright and deliberately NOT published; tests that need
+# it skip when it is absent.
+FOUNDATIONAL_AI_V5_DEV_CANONICAL_TEXT_V1/
+FOUNDATIONAL_AI_V5_DEV_GLINER_CANDIDATES_V2.jsonl
+A6_S6A_EXPLORATORY_CORPUS_AND_TYPE_SUPERVISION_V1/
+A6_S6I_X001_T1_OFFLINE_FINALIZATION_V1/
+A6_S6J_MULTI_DOCUMENT_SPAN_READINESS_V1/
+FOUNDATIONAL_AI_100_FINAL_V2.json
+A6_S4A_DOCUMENT_SPLIT_FREEZE_V1/
+A6_S4Y_CORPUS_EXPANSION_V1/
+
+# v5 experiment packages and historical analytical artifacts
+A2_*/
+A3_*/
+A4_*/
+A5_*/
+A6_*/
+FOUNDATIONAL_AI_*/
+P011_*/
+v5_s3a_v3*/
+V5_DEV_*/
+backups/

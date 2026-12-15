@@ -1,166 +1,453 @@
-# Graph retrieval vs Vector Retrieval
-**Does Graph retrieval outperforms vector retrieval when it comes to questions that require several jumps over related entities?**
+# knowledge_graph_rag — Graph vs Vector Retrieval over Scientific Literature
 
-## Corpus Construction
-This project is based on the idea that graph retrieval is better than vector retrieval for questions requiring two or three hops across related entities. This claim can only be tested if the documents are genuinely related. Before writing any extraction code, I therefore checked whether the corpus supported multi-hop paths.
+A local, evidence-first system that turns scientific publications into a persistent knowledge
+graph and answers questions over it with citations that resolve to exact characters in the
+source paper. It also carries the benchmark that motivated it: whether graph retrieval beats
+vector retrieval on questions that need several hops across related entities.
 
-### Domain
-The corpus covers *retrieval-augmented generation literature*, ranging from open-domain question answering to graph-based retrieval. This domain was selected due to three key properties: a dense internal citation structure, an explicit lineage of 'extends_method' running through the papers, and named datasets and benchmarks that provide the ontology with concrete information to extract.
+Two layers live here, and they address opposite ends of one question:
 
-### Method
-Seven anchor papers form the basis of the corpus. Expansion runs in both directions: backwards through each anchor's referenced works and forwards through works that cite it. The metadata comes from the OpenAlex API.
-
-| OpenAlex ID | Paper | Year |
-|---|---|---:|
-| W2962985038 | Reading Wikipedia to Answer Open-Domain Questions (DrQA) | 2017 |
-| W2947497897 | Latent Retrieval for Weakly Supervised Open Domain QA (ORQA) | 2019 |
-| W2988841832 | Generalization through Memorization: Nearest Neighbor LMs | 2019 |
-| W3007672467 | REALM: Retrieval-Augmented Language Model Pre-Training | 2020 |
-| W3015883388 | Dense Passage Retrieval for Open-Domain QA (DPR) | 2020 |
-| W3039017601 | Leveraging Passage Retrieval with Generative Models (FiD) | 2021 |
-| W3098425262 | Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks | 2020 |
-
-The expansion produced 1,598 candidates. However, selecting from this pool based on either citation count or "number of anchors touched" is ineffective: as most candidates touch exactly one anchor, the ranking system becomes arbitrary. Instead, the candidates are treated as a graph, with an undirected edge wherever one candidate cites another, and reduced to its k-core. Works with fewer than k internal neighbours are repeatedly removed until the set is stable, since removing one work can push its neighbours below the threshold. Anchors are exempt.
-
-| Core | Works remaining |
-|---|---:|
-| 1-core | 1,598 |
-| 2-core | 1,553 |
-| 3-core | 1,459 |
-
-The one-core figure is meaningless: by construction, every candidate has at least one edge to an anchor. The fact that 1,459 works survive the 3-core process is a clear indication that the domain is densely connected.
-
-The final corpus comprises the 200 works with the highest 4-core degree. Thirteen IDs returned no record as OpenAlex had merged or deleted them upstream; however, they still appear in the reference lists of other works. This leaves 187.
-
-### Result
-| Metric | Value |
-|---|---:|
-| Works in corpus | 187 |
-| Reference edges total | 13,764 |
-| Edges landing inside the corpus | 2,247 (16.3%) |
-| Median internal share per work | 20.5% |
-| Works with no internal reference | 23 |
-
-Internal citation density is the deciding factor: it indicates how frequently a reference points to another piece of work within the corpus rather than outside of it. Below 15%, there are too few internal paths for multi-hop questions to have an answer. The 23 works with no outgoing internal references can be accessed, but they are dead ends for traversal.
-
-Every work is recorded in the data/manifest.json file, which contains the SHA-256 of the stored record and the timestamp of its retrieval. This allows a later benchmark run to prove which snapshot it measured against. OpenAlex updates records continuously. Without the manifest, a changed result could not be attributed to the code or the data.
-
-### Full-text availability
-The citation graph is derived from the metadata alone. Full text is only needed for the semantic edges,'uses_dataset', 'evaluates_on' and 'extends_method', so the extent of its coverage is a separate issue.
-
-| Source | Works | Share |
-|---|---:|---:|
-| arXiv (LaTeX source available) | 75 | 40% |
-| ACL Anthology PDF | 26 | 14% |
-| Other open PDF | 54 | 29% |
-| Landing page only, no PDF | 32 | 17% |
-| **Reachable full text** | **155** | **83%** |
-
-The ingestion process is staged accordingly: first the arXiv subset, since the LaTeX source preserves the section structure and citation keys. Next come the ACL PDFs, which share a single production pipeline and are parsed uniformly. Finally, the remaining PDFs are processed, as these span many publishers and will inevitably produce errors. Developing the ontology against the cleanest subset helps to avoid mistaking parser artefacts for extraction errors.
-
-### What went wrong?
-Initially, every anchor resolved to the wrong record. The first pass looked up the anchors by their arXiv DOI (10.48550/arxiv.NNNN.NNNNN). OpenAlex holds both an arXiv preprint record and a merged published record for many papers, and the DOI lookup returns the preprint. These records contain only a fraction of the citations, and in some cases have no reference list at all. QLoRA resolved to a record with zero references, which is impossible for a paper to have.
-
-The consequence is subtle and would have been difficult to trace later on. Works found via citations are attached to the preprint ID, while the reference lists of other corpus members point to the published ID. The same paper exists under two identities with no connection between them, causing the graph to fall apart. This is the entity resolution problem that the project is designed to solve, and it is encountered one level below the application layer.
-
-The solution was to resolve the anchors using a title search instead, with the candidate records printed for manual selection. The first attempt at this also failed because passing sort=cited_by_count:desc overrides OpenAlex's relevance ranking. This means that a title lookup returns every work containing those words, with the most-cited work appearing first. For example, searching for "Dense Passage Retrieval" returned a paper on Raman spectroscopy. Disabling the sort parameter and switching from search to title.search resolved the issue.
-
-The first selection rule was arbitrary. Ranking candidates based on the number of anchors they are connected to becomes problematic when most of them are connected to exactly one. In this case, the code falls back on sorting by ID. This was replaced by the k-core approach, which has the useful property of optimising the same quantity that the density report measures.
-
-Both corrections together:
-
-| | Anchors | Works | Density | Median per work | Isolated |
-|---|---|---:|---:|---:|---:|
-| First attempt | 5 (preprint records) | 142 | 6.1% | 4.9% | 37 |
-| Current | 7 (merged records) | 187 | 16.3% | 20.5% | 23 |
-
-This caveat still stands. Ranking measures each work's position within the full set of 1,553 candidate works, rather than within the final selection of 187. The 187 works with the highest degree in the large graph are not necessarily the 187 works with the highest density. Recomputing the degree on the induced subgraph and iterating would be the correct solution, but with a measured density of 16.3%, it was not worth the added complexity.
-
-
-### Data Quality: 4 Problems 
-
-#### 1. Anchors resolved to preprint records
-
-The first pass looked up the anchors by their Arxiv DOI (10.48550/arxiv.NNNN.NNNNN). OpenAlex holds both an Arxiv preprint record and a merged published record for many papers, but the DOI lookup returns the preprint. However, these records only carry a fraction of the citations, and sometimes no reference list at all.
-
-The consequence is subtle. Works found via citations are attached to the preprint ID, while the reference lists of other corpus members point to the published ID. The same paper exists under two identities with no connection between them, causing the graph to fall apart. This is the entity resolution problem that the project is designed to solve, and it is encountered one level below the application layer.
-
-Anchors are now resolved through a title search, and candidate records are printed for manual selection.
-
-#### 2. Sorting destroyed the title search
-
-The first attempt at title resolution used the sort=cited_by_count:desc parameter, which overrides OpenAlex's relevance ranking. A title lookup then returns every work containing those words, with the most-cited works appearing first. For example, a search for 'Dense Passage Retrieval' returned a paper on surface-enhanced Raman scattering. Disabling the sort parameter and switching from search to title.search resolved the issue.
-
-#### 3. Three records carry titles from unrelated papers
-
-The similarity threshold (src/ingest/verify_titles.py) is used to compare downloaded LaTeX sources against manifest titles. Six of the 64 comparable packages fell below this threshold. Three of these were genuine OpenAlex errors:
-
-| arXiv ID | OpenAlex title | Actual paper |
+| Layer | Where | What it does |
 |---|---|---|
-| 1907.01118 | a condensed-matter physics paper | Neural Machine Reading Comprehension: Methods and Trends |
-| 1907.11692 | a socio-linguistics paper | RoBERTa: A Robustly Optimized BERT Pretraining Approach |
-| 2005.11401 | an unrelated cognitive-science paper | Retrieval-Augmented Generation for Knowledge-Intensive NLP Tasks |
+| **Product** | `kg.py`, `ui.py` | Ingests a PDF, extracts entities, relations and claims with exact offsets, answers questions with validated citations |
+| **Corpus + benchmark** | `src/`, `ontology.yaml`, `gold_set/`, `eval/` | Builds the citation corpus, defines the ontology, extracts over it and measures graph retrieval against vector retrieval |
 
-The other three cases were benign: one was a short-form title, one was a pre-publication title variant and one was a case where the authors reused a previous paper's LaTeX project. Corrections are stored in data/title_overrides.json, each with a stated reason, and the corrected rows are marked 'title_source: manual_override' in the manifest. Titles are not overwritten automatically — most variation is legitimate, and in one case, the source itself carries a placeholder title.
+The product is standard library plus two local model runtimes. The benchmark layer is the
+research programme that produced the corpus, the ontology and the gold set. Each is documented
+where it lives; this file leads with the product because it is what runs.
 
-Getting the comparison to work required a second pass of its own. Source packages routinely ship the conference style template, whose title reads 'Instructions for ACL 2019 Proceedings', as well as sometimes including leftover files from the authors' previous paper. Using the first title found produced ten mismatches, five of which were artefacts of this process. Candidate files are now ranked: a file must contain a '\begin{document}' and a '\title', must not match template markers, and, among the files that survive these criteria, the one with the most '\cite' commands wins. The main files in this corpus are named anything from 'main.tex' to 'Wang-Yu.tex' to '00-main.tex', so filename heuristics were never an option.
+Papers arrive one at a time. Each is integrated incrementally, linked to what the graph already
+holds, and made searchable immediately. Adding knowledge never retrains or replaces the language
+model: the model is a reader over a growing store, not the store itself.
 
-#### 4. Five papers held under two work IDs each
+## Overview
 
-Detected by shared arXiv ID or identical normalised title and year:
+Three capabilities share one SQLite file and one code path:
 
-| arXiv ID | Kept | Citations | Dropped | Citations |
-|---|---|---:|---|---:|
-| 1412.6980 | W1522301498 | 84,695 | W2964121744 | 50,409 |
-| 1506.03340 | W2949615363 | 1,939 | W1544827683 | 1,519 |
-| 1511.02301 | W2126209950 | 333 | W2964267515 | 304 |
-| 1611.01604 | W2552027021 | 337 | W2963871484 | 312 |
-| 2102.05281 | W3198080531 | 114 | W4298324482 | 10 |
+- **Ingestion** — an arbitrary PDF becomes canonical text, entity mentions with exact character
+  offsets, cue-grounded relations, structured claims and a full-text index, in one transaction.
+- **Retrieval** — hybrid: entity-graph traversal, FTS5 over the canonical text, and an optional
+  semantic (embedding) ranking, fused under a character budget.
+- **Reasoning** — a bounded pipeline that decomposes a question, retrieves evidence per part,
+  computes where arithmetic is warranted, and verifies every citation it produced.
 
-The first row clearly illustrates why entity resolution is not a formality: one paper has two identities, and a naive pipeline would discard the one to which 50,409 citation edges are attached.
+Everything extracted is labelled `UNVERIFIED_EXTRACTED`. A validated citation proves the quoted
+characters exist in the cited paper; it does not prove the paper supports the sentence.
 
-The merging process retains the most-cited record as the canonical record and keeps the others as aliases in the data/aliases.json file and in the merged_ids field of each row. Incoming edges are remapped through the alias map rather than being dropped — it's the same pattern that the project applies later to entity names, but here it's at the document layer.
+## Motivation and Project Objective
 
-| | Records | Density | Median | Isolated |
-|---|---:|---:|---:|---:|
-| Before merge | 187 | 16.3% | 20.5% | 23 |
-| After merge | 182 | 16.1% | 20.0% | 19 |
+Reading a field means holding hundreds of claims in mind at once, with their baselines,
+conditions and the paper each came from. A language model alone cannot: its knowledge is frozen
+at training time, its attributions drift, and it cannot show where a sentence came from.
 
-Density falls slightly, which is the correct outcome rather than regression. Citations between the two identities of the same paper become self-references and are removed from the graph, reducing the numerator. The denominator decreases by a smaller amount. The final column is the most meaningful: four papers that were previously counted as dead ends were connected to a second identity all along. A truer figure than 16.3% over 187 database entries is 16.1% over 182 papers.
+The objective is a knowledge base that grows by ordinary use and stays auditable:
 
-### Limitations
+- every assertion carries its paper and the exact character span that states it;
+- adding a paper costs one ingestion, not a training run;
+- retrieval and reasoning are bounded, inspectable steps, not an opaque prompt;
+- contradiction is representable: two papers disagreeing are two rows, not an overwrite.
 
-The ranking during the selection process measures each work's degree within the full set of 1,553 candidate works, rather than within the final set of 187 works selected. The 187 works with the highest degree in the large graph are not necessarily the 187 works with the highest density. Recomputing the degree on the induced subgraph and iterating would be the correct solution, but at the measured density, it was not worth the added complexity.
+The primary success criterion is working practice — the operator can integrate a new paper and
+then retrieve, combine and reason over the accumulated knowledge with traceable evidence.
 
-The title-verification heuristic fails in one known case: arXiv:2109.03502, where the authors reused a project from a previous paper of theirs, and both files carry many citations. The manifest title is correct in this case, so nothing needed to be fixed, but the check would not have caught it if the title had been incorrect.
+## Core Capabilities
 
-The inspect_sources.py --fix-manifest script rewrites the manifest from raw records and discards merged_ids, title_source and title corrections. The two scripts are not aware of each other. If it is ever used again, re-run normalize_corpus.py afterwards.
+| Capability | What it does |
+|---|---|
+| PDF ingestion | Text layer first, OCR fallback; hash-based duplicate refusal; atomic commit |
+| Entity extraction | Frozen GLiNER2 over four labels (`method`, `dataset`, `task`, `metric`), exact offsets |
+| Entity resolution | Whitespace/case/punctuation normalisation only; never merges across types |
+| Relation extraction | Explicit cue phrases between two mentions in one sentence; never co-occurrence |
+| Structured claims | Subject/predicate/role/value/baseline with a verbatim evidence span, validated |
+| Incremental enrichment | A background worker drains a durable per-chunk queue |
+| Hybrid retrieval | Graph + FTS5 + optional embeddings, fused and budgeted |
+| Grounded answers | Citation validation plus deterministic number/subject checks |
+| Scientific reasoning | Decomposition, per-part evidence, arithmetic, finding labels, verification |
+| Literature discovery | arXiv search, licence gate, selection, acquisition, integration |
+| Local interface | Browser UI over the same engine; binds `127.0.0.1`, no authentication |
 
-High-degree foundational papers such as Adam, BERT and the Transformer are included in the corpus because they are cited by nearly everything. This has been done deliberately: a graph in which all paths eventually converge on a shared foundation accurately reflects the field, and 'which RAG methods build on the same base model' is a legitimate multi-hop question. For this to be useful, the ontology will need to distinguish between 'extends' and 'uses as a tool'.
+## Corpus and Benchmark Layer
 
+The benchmark layer lives in `src/` and is unchanged by the product work. It answers the
+original question: does graph retrieval outperform vector retrieval when the question requires
+several jumps across related entities? Answering it required a corpus that genuinely has those
+paths, so that work came first.
 
+The corpus is 182 works on retrieval-augmented generation, selected from 1,598 OpenAlex
+candidates by k-core of the internal citation graph: **16.1% internal citation density**, median
+20.0% per work, 19 isolated works, 83% with reachable full text. Papers arrive through OpenAlex
+metadata, then arXiv or ACL Anthology sources. Two identities of the same paper are merged and
+the higher-citation record is kept.
 
+That layer requires Neo4j and pgvector (`docker-compose.yml`, `scripts/infra_up.sh`) and its
+dependencies are in `requirements.txt`. Its full narrative — the corpus construction, the four
+data-quality failures and their fixes, the cost model and the reproduction commands — is in
+[`README_CORPUS.md`](README_CORPUS.md), kept verbatim from the benchmark work.
 
+The two layers share one ontology. `ontology.yaml` defines the same four extracted entity types
+the product's extractor emits (`method`, `dataset`, `metric`, `task`) and the typed relations
+between them, so a corpus extracted by either path describes entities the same way.
 
+## System Architecture
 
-
-
-
-
-### Cost
-The OpenAlex API has a free metered tier with a daily usage limit of $1.00, and the cost of each response is reported separately. A full corpus build comprises 25 calls at approximately $0.0025 each. The client tracks cumulative spending and stops before the configurable limit is exceeded.
-
-### Reproducing
-
+```mermaid
+flowchart LR
+  P[Scientific<br/>publications] --> I[PDF ingestion<br/>text layer / OCR]
+  I --> C[Canonical text<br/>+ exact offsets]
+  C --> E[Entity extraction<br/>GLiNER2, 4 labels]
+  E --> CL[Structured claims<br/>+ evidence spans]
+  C --> F[FTS5 index<br/>chunks, sentences, spans]
+  CL --> V[Semantic embeddings<br/>BGE-small, CPU]
+  E --> G[(Persistent knowledge graph<br/>SQLite)]
+  CL --> G
+  F --> G
+  V --> G
+  G --> R[Hybrid retrieval<br/>graph + lexical + semantic]
+  R --> S[Evidence-grounded<br/>scientific reasoning]
+  S --> A[Answer + validated<br/>citations]
 ```
-python -m src.ingest.fetch --resolve                    # resolve anchors, pick W-IDs
-python -m src.ingest.fetch --dry-run                    # inspect core sizes
-python -m src.ingest.fetch --citing-per-anchor 800 \
-    --limit 200 --min-degree 4                          # build
-python -m src.ingest.inspect_sources --fix-manifest     # full-text audit
-python -m src.ingest.fetch_arxiv                      # download arXiv sources
-python -m src.ingest.verify_titles                    # check titles, find duplicates
-python -m src.ingest.normalize_corpus  
+
+One process family, no services to operate beyond the two local model endpoints:
+
+| File | Responsibility |
+|---|---|
+| `kg.py` | The engine: schema, ingestion, retrieval, claims, reasoning, CLI (standard library only) |
+| `ui.py` | Browser interface over `kg.py`; no second backend, no new schema |
+| `gliner_server.py` | Local CPU GLiNER2 extractor behind `POST /extract` |
+| `embed.py` | Embedding child process (`stdin`/`stdout` JSON lines), isolated from the engine |
+
+Data flow, ingestion states, provenance fields and recovery are in
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md). The benchmark layer's contracts are the 16
+specifications in [`docs/specs/`](docs/specs/), led by
+[`implementation-spec.md`](docs/specs/implementation-spec.md).
+
+## Scientific Knowledge Representation
+
+The graph is relational, content-addressed, and every row is traceable to characters:
+
+- `papers` — identity (`ARXIV:<id>` or `PDF:<sha prefix>`), canonical text path and hash, PDF
+  hash, extraction label, JSON `provenance` (engine, pages, chunk policy, endpoint, model).
+- `entities` — `entity_id = sha256(norm_surface, type)`; a surface under two types stays two
+  entities.
+- `mentions` — `mention_id = sha256(paper_id, type, start, end)`, with the exact span.
+- `relations` — subject mention, cue-grounded predicate, object mention, evidence span, and a
+  `SUPPORTED`/`FLAGGED` validation verdict that is stored rather than deleted.
+- `claims` — one structured statement: subject, predicate, object, value, unit, baseline,
+  conditions, limitation, role, evidence offsets, extraction model, status. Identity is
+  content-addressed over the statement, so a repeated finding is one claim with several spans
+  and a different number is a different claim.
+- `search` — FTS5 rows for chunks, sentences, mention surfaces and relation evidence, sharing
+  the same offsets as the graph.
+- `embeddings` — one vector per statement, keyed by `(source_type, source_id, model)` with a
+  content hash re-checked against the canonical text before use.
+- `claim_runs` — the durable extraction queue: state, model, finished chunk indices, counters.
+
+Canonical texts and PDFs live beside the graph (`KG_DATA_DIR`), not inside it, because claim
+offsets address them. Losing them loses the evidence.
+
+## Automatic Literature Acquisition
+
+A paper can arrive without the operator downloading anything:
+
+```bash
+python3 kg.py discover "KV-cache quantization for inference" --limit 20
+python3 kg.py select-publication 2309.06180
+python3 kg.py acquire --limit 1
 ```
 
-Raw records and downloaded sources are Git ignored. The following files are versioned: anchors.txt, data/manifest.json, data/aliases.json and data/title_overrides.json. This means that the corpus can be reconstructed without storing several hundred megabytes in the repository.
+Discovery is arXiv only, paced at the API's ≥3 s, bounded in results and batch size. Ranking
+combines abstract cosine (the existing embedder) with lexical overlap; the score orders reading
+and is stated in the interface to be nothing more than that. A licence gate reads the abs page:
+CC BY / BY-SA / BY-NC / CC0 integrate; no-derivatives terms, arXiv's non-exclusive distribution
+licence and unstated terms are refused unless the operator explicitly overrides. Duplicates are
+detected by arXiv id and by the arXiv stamp inside canonical text, so a paper previously
+uploaded as a PDF is recognised. Everything after the download is the existing ingestion path.
+
+## Hybrid Retrieval
+
+Retrieval answers a question from four independent signals, then deduplicates by span so a
+passage found twice costs the budget once:
+
+1. **Graph seeds** — entities whose normalised name appears in the question.
+2. **Graph traversal** — relations touching those entities, one hop further (depth 2 default).
+3. **Full text** — FTS5 over canonical chunks, sentences, mention surfaces and relation evidence.
+4. **Semantic** — cosine over sentence and claim embeddings, fused with FTS5 by reciprocal rank.
+
+Results are cut to a character budget (6000 by default). Every passage records `via`
+(`graph`/`text`/`semantic`/`combined`). Embeddings are optional: without them the ranking is
+exactly what it was before they existed.
+
+## Evidence-Grounded Scientific Reasoning
+
+`kg.py reason` is a pipeline, not a longer prompt:
+
+1. **Plan** — one bounded call returns objective, constraints, variables and ≤4 subquestions; a
+   malformed plan falls back to the question's own conjunctions and says so.
+2. **Evidence** — each subquestion retrieves under its own reserved share; one refinement round.
+3. **Quality** — spans re-read from canonical text, bibliography spans refused, claim fields kept
+   only where the quoted sentence states them.
+4. **Synthesis** — one call returns findings labelled `DIRECT`, `DERIVED`, `ASSUMPTION` or
+   `HYPOTHESIS`, plus conflicts and missing evidence.
+5. **Verify** — citation existence; a `DIRECT` statement resting on two papers is relabelled
+   `DERIVED`; numbers must occur in a cited passage; a named subject absent from the premise set
+   is flagged.
+
+Arithmetic from a stated parameter count and bit width is computed from an AST whitelist and
+labelled `COMPUTED`, never mixed with published numbers. Bounds: ≤4 subquestions, 1 refinement,
+2 model calls, one 300 s deadline, one generation lock.
+
+Verification can disprove an attribution. It cannot prove entailment, and the interface says so.
+
+## Installation and Requirements
+
+Standard library Python (3.11+), plus the PDF toolchain and two local model runtimes:
+
+| Component | Requirement | Measured on the reference host |
+|---|---|---|
+| Engine, interface | Python 3.11+, no third-party packages | — |
+| PDF pipeline | `pdftotext`, `pdfinfo`, `pdftoppm` + `tesseract` for scans | — |
+| GLiNER2 extractor | Separate venv with `torch`, `transformers`, `gliner2`; 747 MB snapshot | ~19 s load, ~1.1–1.3 GB RSS, 1.7–2.7 s per 384-word chunk |
+| Embedder | Separate venv with `torch`, `transformers`; 133 MB model | ~25 ms per batch of 16; 2857 vectors indexed in 118.8 s cold |
+| Language model | Any Ollama server exposing `/api/chat` | ~9.8 s per claim chunk, 132 chunks in ~21.5 min |
+
+The benchmark layer needs more: `pip install -r requirements.txt` (Neo4j driver, pgvector, the
+pinned `torch`/`transformers` pair) and, for the tests that reach a store,
+`scripts/infra_up.sh` to bring up the Compose stack.
+
+Reference host: MacBook Air, Intel i5, 8 GB RAM, CPU inference for both extractors, Ollama on a
+second machine over a private network. These are operational observations on one machine, not a
+controlled benchmark. A 16 GB machine with an SSD is a comfortable minimum; expect the extractor
+to be the slowest step on CPU.
+
+Setup commands: [`docs/QUICKSTART.md`](docs/QUICKSTART.md).
+
+## Configuration
+
+Copy the example and edit it:
+
+```bash
+cp kg.local.env.example kg.local.env     # git-ignored
+```
+
+| Variable | Purpose | Default |
+|---|---|---|
+| `KG_LLM_URL` | Ollama `/api/chat` endpoint (UI, worker, reasoning) | `http://127.0.0.1:11434/api/chat` |
+| `KG_LLM_MODEL` | Model name; recorded with every claim it extracts | `qwen3:4b-instruct` |
+| `KG_GLINER_URL` | GLiNER2 `/extract` endpoint | `http://127.0.0.1:8001/extract` |
+| `KG_GLINER_PYTHON` | Interpreter with `torch`+`gliner2` for the local server | `./.venv-gliner/bin/python` |
+| `GLINER_MODEL_DIR` | Pinned GLiNER2 snapshot directory | Hugging Face cache |
+| `KG_EMBED_PYTHON` | Interpreter with `torch`+`transformers` for embeddings | current interpreter |
+| `KG_EMBED_MODEL_DIR` | Embedding model directory | Hugging Face cache |
+| `KG_EMBED_THREADS` | CPU threads for the embedder | `2` |
+| `KG_DATA_DIR` | Stored PDFs and canonical texts | repository root |
+| `KG_LLM_TIMEOUT` | Per-call model timeout, seconds | `180` |
+
+Precedence: **CLI flag > environment > `kg.local.env` > built-in default**. The file is read at
+import; the environment is never overwritten by it. `KG_CONFIG_FILE` points at a different file.
+
+The UI and the worker read the same values, so they cannot disagree about which endpoint or
+model they use. If you point `KG_LLM_MODEL` at a different model after a paper is complete, the
+queue re-asks that paper from chunk 0 with fresh counters: the row records the model its answers
+belong to, so no existing claim is silently attributed to a model that never produced it.
+
+## Quick Start
+
+```bash
+# one-time: interpreters, models, local settings
+python3 -m venv .venv-gliner && .venv-gliner/bin/pip install torch transformers 'gliner2[local]'
+python3 -m venv .venv-embed   && .venv-embed/bin/pip install torch transformers
+cp kg.local.env.example kg.local.env      # then set GLINER_MODEL_DIR and KG_EMBED_PYTHON
+
+# three terminals, from anywhere
+scripts/start-gliner.sh
+scripts/start-worker.sh
+scripts/start-ui.sh                       # http://127.0.0.1:8765
+```
+
+The scripts resolve the repository root themselves, load `kg.local.env`, check their
+prerequisites with an actionable message, and refuse to start a second copy of the same
+application. `start-worker.sh` and `start-ui.sh` pass their arguments through to `kg.py
+claims-run` and `ui.py`.
+
+## Usage Examples
+
+```bash
+# integrate a PDF, then let the worker enrich it in the background
+python3 kg.py ingest-pdf paper.pdf
+python3 kg.py claims-queue && python3 kg.py claims-run --once
+
+# ask, with citations validated against retrieved spans
+python3 kg.py ask "How does KTO differ from DPO?"
+
+# see the evidence without calling a model
+python3 kg.py retrieve "What connects The Pile and GPT-3?" --budget 4000
+
+# graph inspection
+python3 kg.py stats
+python3 kg.py search pile
+python3 kg.py papers-for "the pile"
+python3 kg.py cross-paper
+python3 kg.py neighbors "The Pile"
+python3 kg.py claims FlashAttention --limit 10
+python3 kg.py evidence ARXIV:2402.01306 8203 8371
+
+# reasoning with per-part evidence and arithmetic
+python3 kg.py reason "Estimate the 4-bit weight storage of a 4B-parameter model"
+
+# maintenance
+python3 kg.py backup /path/to/backup-$(date +%Y%m%d).sqlite3
+python3 kg.py index-status
+```
+
+Exit codes: `ask` returns `0` answered, `1` no evidence (no model call), `2` endpoint
+unreachable. `ingest-pdf` returns `0` ingested or already present, `2` extraction failed with the
+graph unchanged.
+
+## Current Implementation Status
+
+Implemented and tested: KG-01 through KG-10 (graph, ingestion, retrieval, interface, claims,
+continuous processing, semantic retrieval, reasoning, local extractor, arXiv acquisition).
+Per-milestone acceptance reports are in `KG_0*_REPORT.md` and `KG_10_*.md`.
+
+Production knowledge base, measured read-only on 2026-12-15:
+
+| Measure | Value |
+|---|---|
+| Publications integrated | 10 |
+| Entities / mentions / relations | 2,907 / 7,897 / 83 |
+| Unique persisted claims | 880 |
+| Cumulative accepted-claim counter | 885 |
+| Cross-paper entities | 222 |
+| Embedded passages | 2,857 (2,638 sentences + 219 claim spans) |
+| Claims eligible for semantic coverage / covered | 574 / 559 |
+| Pending embeddings | 0 |
+| Claim extraction | 947/947 chunks, 10/10 runs `COMPLETE`, 0 failed |
+| SQLite `integrity_check` | ok |
+
+The 5-row gap between the counter and the table is expected and documented: the counter tallies
+accepted extraction objects, while a statement accepted twice from overlapping chunks is one
+content-addressed row with two spans. Claims carry two extraction-model labels
+(`qwen3:4b-instruct`, `qwen3:4b-instruct-2507-q4_K_M`) because the worker's model changed; the
+provenance is therefore not uniform across the corpus.
+
+The three most recently integrated papers contributed 69 unique claims. The corrected worker
+processed their remaining 132 chunks in about 21.5 minutes (~9.8 s per chunk including skips and
+indexing). These numbers describe the graph's size; they are not evidence of answer quality or
+of scientific reasoning accuracy.
+
+The production graph these figures describe lives on the operator's machine and is not
+published. Nothing in this repository depends on it: `kg.py` creates an empty graph on first use
+and fills it by ingestion.
+
+Not implemented: multi-user access, authentication, distributed workers, a vector database,
+relation learning beyond cue phrases, and any evaluation showing that more knowledge improves
+answer quality (see Known Limitations).
+
+## Testing
+
+```bash
+python3 -m pytest tests -q                                   # everything installed
+python3 -m pytest tests/test_kg_*.py -q                      # product layer only
+```
+
+Two suites share `tests/`:
+
+- **Product** (`tests/test_kg_*.py`) — standard library plus `pytest`. Starts its own stub
+  GLiNER2 and Ollama servers, writes to temporary databases, never touches
+  `knowledge_graph.sqlite3`.
+- **Benchmark** (everything else under `tests/`) — needs `requirements.txt` plus the Docker
+  Compose stack for the tests that reach Neo4j or pgvector.
+
+Measured on 2026-12-15 on the reference host, product suite run per file: 13 modules, **114
+passed**. In a checkout without the corpus described below, 91 pass and 23 skip.
+
+Some product tests ingest the admitted development corpus — three canonical texts and the frozen
+GLiNER2 extraction baseline. Those files are held under the papers' own copyright and are
+deliberately not published, so the tests that need them skip when the files are absent rather
+than fail. They check:
+
+| Module | What needs the corpus |
+|---|---|
+| `test_kg_v1`, `test_kg_v3` | Graph integrity, offsets, retrieval over the three admitted papers |
+| `test_kg_v2` | Atomicity of a failed extraction once a paper exists |
+| `test_kg_v4` | Interface pages rendered over a real graph |
+| `test_kg_v10` | The evaluation/holdout boundary, which reads the frozen split registries |
+
+To run them, place those artifacts at the paths `kg.DOCS` names; `.gitignore` lists every one.
+The gate is `kg.corpus_available()`, so nothing is skipped silently once the files are present.
+
+## Known Limitations
+
+- **Small models misattribute.** A 4B local model produces sentences that blend two papers, or
+  credit a result to the wrong method. Deterministic checks catch some of this, not all.
+- **Citation validation is not entailment.** A validated reference proves the characters exist
+  among the retrieved passages. It does not prove the passage supports the sentence.
+- **Entity types can be wrong.** A metric may be labelled `method`; stored as-is and visible.
+- **Relation extraction is conservative by design.** Only explicit cue phrases between two
+  mentions in one sentence become edges, so recall is low (83 relations over 10 papers).
+- **Claim coverage varies widely.** From 6 to 536 claims per paper; benchmark tables are skipped
+  and prose style matters more than paper length.
+- **PDF layout hurts extraction.** Two-column merges, running headers and bibliography
+  boundaries degrade canonical text, and everything downstream inherits that.
+- **More knowledge is not yet shown to help.** Adding three papers made more evidence reachable
+  but did not improve the synthesised answer in the recorded comparison.
+- **The KIVI rejection counter is inflated** by the fixed worker regression (341 recorded
+  rejections for that paper); the claims themselves are unaffected.
+- **Model identity across inference hosts is unestablished.** Two model names appear in the
+  corpus; whether they are the same weights behind different tags is not known.
+- **Historical research validation is separate.** The frozen evaluation and holdout programme is
+  not product functionality and is not shipped here.
+- **The interface has no authentication.** It binds `127.0.0.1` only; never expose it.
+
+## Roadmap
+
+Ordered by what the current system cannot do, not by ambition:
+
+1. Entailment checking for citations beyond character existence (a second model pass or a
+   trained verifier), measured against the existing deterministic checks.
+2. Relation extraction with typed cues and negation scope, evaluated on a labelled sample.
+3. Claim de-duplication across paraphrase, so the same finding in two papers is one statement
+   with two sources.
+4. Multi-model provenance: re-extract a paper under a new model into a parallel run and compare,
+   instead of choosing one model per paper.
+5. A retrieval-quality harness on a fixed question set, so semantic changes are measured rather
+   than argued.
+
+No item here is started. KG-11 does not exist.
+
+## Licensing
+
+**No `LICENSE` file is present, and none has been chosen.** Absent one, default copyright
+applies: the code is not granted for reuse. Selecting a licence is an operator decision. Until
+it is made, treat the repository as all rights reserved.
+
+The material in this repository has mixed provenance, and no single licence can cover all of it:
+
+| Item | Status |
+|---|---|
+| Code written for this project | No licence granted; operator decision pending |
+| `gold_set/` annotations | Authored here; same status as the code |
+| OpenAlex metadata (`data/manifest.jsonl`) | OpenAlex is CC0; derived rows carry attribution in the file |
+| Canonical texts, PDFs, LaTeX sources | **Not in this repository.** Under the papers' own copyright; `.gitignore` keeps them out |
+| Model weights (GLiNER2, embedders) | **Not in this repository.** Downloaded at setup under their own licences |
+
+Both layers are therefore compatible with publication as they stand: neither ships third-party
+full text or weights. The benchmark layer's `src/ingest/fetch_arxiv.py` states the same boundary
+for arXiv sources.
+
+## Repository Scope
+
+Tracked: the engine, interface, extractor and embedder; the benchmark layer (`src/`,
+`ontology.yaml`, `gold_set/`, `eval/`, `prompts/`, `docs/specs/`); both test suites; the
+milestone reports; and this documentation.
+
+Untracked by design, and listed in `.gitignore`:
+
+- the production graph (`knowledge_graph.sqlite3`) and its backups;
+- ingested PDFs and canonical texts;
+- the admitted development corpus and the frozen extraction baseline the product tests read;
+- model caches and weights;
+- local configuration (`kg.local.env`, `.env`);
+- every historical experiment artifact.
+
+None of it is required to read, build or test the code, and none of it is published.

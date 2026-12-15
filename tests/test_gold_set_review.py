@@ -17,9 +17,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
-WORKTREE = Path("/tmp/knowledge_graph_rag_issue95")
-REVIEW = WORKTREE / "scripts" / "gold_set" / "review.py"
-AUTHOR = WORKTREE / "scripts" / "gold_set" / "author.py"
+REVIEW = ROOT / "scripts" / "gold_set" / "review.py"
+AUTHOR = ROOT / "scripts" / "gold_set" / "author.py"
 
 
 # Import the real author package so internal review.py imports resolve to the same
@@ -28,7 +27,7 @@ AUTHOR = WORKTREE / "scripts" / "gold_set" / "author.py"
 import scripts.gold_set.author as _author_pkg  # noqa: E402
 author = _author_pkg
 
-# Replace the review module with the worktree copy so we exercise #95's code.
+# Load the review module from this checkout so we exercise #95's code.
 spec = importlib.util.spec_from_file_location("scripts.gold_set.review", REVIEW)
 review = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = review

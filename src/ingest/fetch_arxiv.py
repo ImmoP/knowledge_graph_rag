@@ -38,7 +38,6 @@ MANIFEST = ROOT / "data" / "manifest.jsonl"
 LATEX = ROOT / "data" / "raw" / "latex"
 PDF = ROOT / "data" / "raw" / "pdf"
 FULLTEXT_MANIFEST = ROOT / "data" / "fulltext_manifest.jsonl"
-USER_AGENT = "kg-rag-corpus/0.1 (research project; contact: Immo.Primus@gmx.de)"
 
 EPRINT = "https://export.arxiv.org/e-print/{arxiv_id}"
 

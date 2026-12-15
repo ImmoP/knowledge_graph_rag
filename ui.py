@@ -1,0 +1,1189 @@
+#!/usr/bin/env python3
+"""KG-04: minimal local browser interface over kg.py.
+
+A thin HTTP layer over the existing product. Ingestion, retrieval, citation validation and
+the SQLite schema are kg.py's; nothing here re-implements them, opens a second database
+format, or calls the network except the two local services the graph already uses.
+
+    python3 ui.py                      # http://127.0.0.1:8765 on knowledge_graph.sqlite3
+    python3 ui.py --db /tmp/copy.sqlite3 --port 8800
+
+Binds to 127.0.0.1 by default. There is no authentication: it is a local operator tool.
+"""
+import argparse
+import html
+import json
+import os
+import re
+import shutil
+import socket
+import sys
+import sqlite3
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from email.parser import BytesParser
+from email.policy import HTTP
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, quote, urlsplit
+
+import kg
+
+MAX_UPLOAD = 60 * 1024 * 1024
+INGEST_LOCK = threading.Lock()   # one writer in this process; SQLite's lock covers other processes
+SQUASH = re.compile(r"\s+")      # collapse runs of whitespace for display
+e = html.escape
+
+
+# ---------------------------------------------------------------- service availability
+
+def gliner_status():
+    url = kg.GLINER_ENDPOINT
+    try:
+        socket.create_connection((urlsplit(url).hostname, urlsplit(url).port or 80),
+                                 timeout=3).close()
+    except OSError as exc:
+        return {"name": "GLiNER2 extractor", "ok": False, "endpoint": url,
+                "detail": f"unreachable ({exc.__class__.__name__}); ingestion is disabled. "
+                          f"Start it:\n{kg.gliner_restore_command()}"}
+    return {"name": "GLiNER2 extractor", "ok": True, "endpoint": url,
+            "detail": f"listening; labels {', '.join(kg.GLINER_LABELS)}, floor {kg.GLINER_FLOOR}"}
+
+
+def llm_status():
+    url = kg.LLM_URL
+    tags = url.rsplit("/api/", 1)[0] + "/api/tags"
+    try:
+        with urllib.request.urlopen(tags, timeout=3) as response:
+            models = [m.get("name") for m in json.loads(response.read())["models"]]
+    except (urllib.error.URLError, OSError, ValueError, KeyError) as exc:
+        return {"name": "Ollama (local LLM)", "ok": False, "endpoint": url,
+                "detail": f"unreachable ({exc.__class__.__name__}); questions cannot be "
+                          f"answered, evidence retrieval still works"}
+    if kg.LLM_MODEL not in models:
+        return {"name": "Ollama (local LLM)", "ok": False, "endpoint": url,
+                "detail": f"server up but model {kg.LLM_MODEL} is not installed; "
+                          f"available: {', '.join(models)}"}
+    return {"name": "Ollama (local LLM)", "ok": True, "endpoint": url,
+            "detail": f"{kg.LLM_MODEL} available"}
+
+
+def semantic_status(db_path):
+    """The semantic index as the page shows it: model, coverage, and whether it can be extended.
+
+    Pending work is not computed here: counting it reads every paper's text, and the page is
+    refreshed on every question. `kg.py index-status` reports it.
+    """
+    path = db_file(db_path)
+    if not path.exists():
+        return {"name": "Semantic index", "ok": False, "endpoint": str(path),
+                "detail": "graph file not found; nothing was created"}
+    db = sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True)
+    try:
+        status = kg.index_status(db)
+    except sqlite3.Error as exc:
+        return {"name": "Semantic index", "ok": False, "endpoint": str(path), "detail": str(exc)}
+    finally:
+        db.close()
+    interpreter = Path(os.environ.get("KG_EMBED_PYTHON") or sys.executable)
+    if not status["model"]:
+        return {"name": "Semantic index", "ok": False, "endpoint": kg.EMBED_MODEL_DEFAULT,
+                "detail": "no embeddings yet; lexical and graph retrieval are unaffected. "
+                          "Build it with `python3 kg.py index`."}
+    runtime = interpreter.exists()
+    return {"name": "Semantic index", "ok": runtime, "endpoint": status["model"],
+            "detail": (f"{status['sentences_indexed']} sentences · "
+                       f"{status['claims_indexed']} of {status['claims']} body claims embedded · "
+                       f"embedder {interpreter}" + ("" if runtime else " (missing)")
+                       + " · CPU, local model cache")}
+
+
+def db_file(db_path):
+    path = Path(db_path)
+    return path if path.is_absolute() else kg.ROOT / path
+
+
+def db_status(db_path):
+    path = db_file(db_path)
+    name = {"name": "SQLite graph", "endpoint": str(path)}
+    if not path.exists():
+        return {**name, "ok": False, "detail": "file not found; nothing was created"}
+    try:
+        # Read-only: a health probe must never create or migrate a database.
+        db = sqlite3.connect(f"file:{quote(str(path))}?mode=ro", uri=True)
+        try:
+            papers = db.execute("SELECT count(*) FROM papers").fetchone()[0]
+            check = db.execute("PRAGMA quick_check").fetchone()[0]
+        finally:
+            db.close()
+    except sqlite3.Error as exc:
+        return {**name, "ok": False, "detail": f"{exc}"}
+    if check != "ok":
+        return {**name, "ok": False, "detail": f"integrity check: {check}"}
+    return {**name, "ok": True, "detail": f"{papers} papers, readable, integrity ok"}
+
+
+# ---------------------------------------------------------------- upload validation
+
+def multipart_parts(content_type, body):
+    """{field: (filename or None, bytes)} from one multipart/form-data body."""
+    if not content_type.lower().startswith("multipart/form-data"):
+        raise ValueError("expected multipart/form-data")
+    head = b"Content-Type: " + content_type.encode("latin-1") + b"\r\nMIME-Version: 1.0\r\n\r\n"
+    message = BytesParser(policy=HTTP).parsebytes(head + body)
+    if not message.is_multipart():
+        raise ValueError("malformed multipart body")
+    out = {}
+    for part in message.iter_parts():
+        name = part.get_param("name", header="content-disposition")
+        if name:
+            out[name] = (part.get_filename(), part.get_payload(decode=True) or b"")
+    return out
+
+
+def validate_upload(filename, data):
+    """Reject what would fail later, before any extraction work or file write happens."""
+    if not filename or not filename.lower().endswith(".pdf"):
+        raise ValueError("only .pdf files are accepted")
+    if not data:
+        raise ValueError("the file is empty")
+    if len(data) > MAX_UPLOAD:
+        raise ValueError(f"file is larger than {MAX_UPLOAD // 2**20} MB")
+    if not data.startswith(b"%PDF-"):
+        raise ValueError("not a PDF: the %PDF- header is missing")
+
+
+# ---------------------------------------------------------------- page fragments
+
+def services_html(db_path):
+    cards = []
+    for status in (gliner_status(), llm_status(), semantic_status(db_path), db_status(db_path)):
+        state = "available" if status["ok"] else "unavailable"
+        cards.append(
+            f'<li class="svc {state}"><span class="dot" aria-hidden="true"></span>'
+            f'<b>{e(status["name"])}</b> — <b>{state}</b><br>'
+            f'<code>{e(status["endpoint"])}</code><br>'
+            f'<span class="detail">{e(status["detail"])}</span></li>')
+    return '<ul class="services">' + "".join(cards) + "</ul>"
+
+
+def paper_rows(db):
+    return db.execute(
+        "SELECT p.paper_id, p.title, p.chars, p.extraction, p.assertion_status, p.ingested_at,"
+        " p.pdf_sha256 IS NOT NULL,"
+        " (SELECT count(*) FROM mentions m WHERE m.paper_id=p.paper_id),"
+        " (SELECT count(*) FROM relations r WHERE r.paper_id=p.paper_id),"
+        " (SELECT count(*) FROM claims c WHERE c.paper_id=p.paper_id),"
+        " r.status, r.done, r.total, r.rejected, r.detail"
+        " FROM papers p LEFT JOIN claim_runs r ON r.paper_id=p.paper_id"
+        " ORDER BY p.ingested_at, p.paper_id").fetchall()
+
+
+def stats_html(db):
+    s = kg.stats(db)
+    papers = {r[0]: r[1] for r in paper_rows(db)}
+    totals = "".join(f'<tr><th scope="row">{e(k.replace("_", " "))}</th><td>{v}</td></tr>'
+                     for k, v in s.items() if k != "documents")
+    docs = "".join(
+        f'<tr><td>{e(pid)}</td><td>{e(papers.get(pid, "")[:70])}</td>'
+        f'<td>{chars}</td><td>{mentions}</td><td>{relations}</td><td>{claims}</td></tr>'
+        for pid, _title, chars, *_rest, mentions, relations, claims in paper_rows(db))
+    q = kg.queue_summary(db)
+    pct = round(100 * q["chunks_done"] / q["chunks_total"]) if q["chunks_total"] else 0
+    index = kg.index_status(db) if kg.has_embeddings(db) else None
+    embedding = ""
+    if index:
+        embedding = (
+            '<br><b>Semantic index</b> — '
+            + (f'model <code>{e(index["model"])}</code> · '
+               f'{index["sentences_indexed"]} sentences · '
+               f'{index["claims_indexed"]} of {index["claims"]} body claims embedded'
+               if index["model"] else
+               'not built yet; lexical and graph retrieval work without it')
+            + '<form method="post" action="/index" style="display:inline">'
+              '<button type="submit">Index next batch</button></form>')
+    progress = (
+        f'<div class="card"><b>Corpus enrichment</b> — '
+        f'{q["chunks_done"]} of {q["chunks_total"]} chunks processed ({pct}%) · '
+        f'{q["claims"]} claims stored · {q["rejected"]} extraction objects rejected<br>'
+        + " · ".join(f"{e(k)}: {v}" for k, v in q["states"].items() if v)
+        + ("" if any(q["states"].values()) else "no paper scheduled yet")
+        + embedding
+        + '</div>')
+    return (
+        '<section id="stats"><h2>Graph statistics</h2>'
+        f'<table><caption>Totals</caption><tbody>{totals}</tbody></table>'
+        + progress +
+        "<table><caption>Per paper</caption><thead><tr><th>paper</th><th>title</th>"
+        "<th>chars</th><th>mentions</th><th>relations</th><th>claims</th></tr></thead>"
+        f"<tbody>{docs}</tbody></table>"
+        '<p class="note">Every mention and relation is an <b>UNVERIFIED_EXTRACTED</b> '
+        "assertion with canonical character offsets, not a fact.</p></section>")
+
+
+def control(pid, run_status, action, label):
+    return (f'<form method="post" action="/claims" style="display:inline">'
+            f'<input type="hidden" name="paper" value="{e(pid)}">'
+            f'<input type="hidden" name="action" value="{e(action)}">'
+            f'<button type="submit">{e(label)}</button></form> ')
+
+
+def run_cell(pid, run_status, done, total, rejected, detail):
+    """One paper's enrichment state: ingestion is separate from extraction, always."""
+    if run_status is None:
+        return ("<b>not scheduled</b><br>" + control(pid, run_status, "enqueue", "Schedule"))
+    finished = len([i for i in str(done or "").split(",") if i.strip().isdigit()])
+    state = (f'<b>{e(run_status)}</b> {finished}/{total or "?"} chunks'
+             f' · {rejected or 0} rejected')
+    if detail and run_status in ("FAILED", "PAUSED"):
+        state += f'<br><span class="detail">{e(str(detail)[:200])}</span>'
+    if run_status in ("PENDING", "RUNNING"):
+        state += "<br>" + control(pid, run_status, "pause", "Pause")
+        state += control(pid, run_status, "next", "Extract next chunk")
+    elif run_status == "PAUSED":
+        state += "<br>" + control(pid, run_status, "resume", "Resume")
+    elif run_status == "FAILED":
+        state += "<br>" + control(pid, run_status, "resume", "Retry")
+    return state
+
+
+def papers_html(db):
+    rows = paper_rows(db)
+    if not rows:
+        return '<section id="papers"><h2>Paper library</h2><p>No papers yet.</p></section>'
+    body = ""
+    for (pid, title, chars, extraction, status, ingested, has_pdf, mentions, relations,
+         claims, run_status, done, total, rejected, detail) in rows:
+        body += (
+            f'<tr><td><code>{e(pid)}</code></td><td>{e(title)}</td>'
+            f'<td>{claims}</td>'
+            f'<td>{run_cell(pid, run_status, done, total, rejected, detail)}</td>'
+            f'<td>{mentions} / {relations}</td>'
+            f'<td title="{e(status)}">'
+            f'{"ingested · pdf stored" if has_pdf else "ingested · text only"}</td>'
+            f'<td><code>{e(extraction)}</code><br><code>{e(ingested)}</code></td></tr>')
+    return (
+        '<section id="papers"><h2>Paper library</h2>'
+        '<p class="note">Ingestion (searchable immediately) and claim extraction are '
+        "independent: a paper is listed here the moment its PDF is integrated, whether or not "
+        "its claims have been extracted. The worker (<code>python3 kg.py claims-run</code>) or "
+        "the buttons below advance extraction.</p>"
+        '<table><thead><tr><th>paper</th><th>title</th><th>claims</th>'
+        '<th>claim extraction</th><th>mentions / relations</th><th>ingestion</th>'
+        '<th>extraction model<br>ingested (UTC)</th></tr></thead>'
+        f"<tbody>{body}</tbody></table></section>")
+
+
+def forms_html():
+    return f"""
+<section id="ingest"><h2>Add a paper</h2>
+<form method="post" action="/ingest" enctype="multipart/form-data" data-pending="Ingesting: canonicalising, extracting with GLiNER2, writing one transaction">
+  <label>PDF file <input type="file" name="file" accept="application/pdf,.pdf" required></label>
+  <button type="submit">Ingest PDF</button>
+  <p class="note">Duplicate PDF or duplicate text is refused and nothing is written. A failed
+  extraction leaves the graph untouched. Max {MAX_UPLOAD // 2**20} MB.</p>
+</form></section>
+
+<section id="ask"><h2>Ask a question</h2>
+<form method="post" action="/ask" enctype="multipart/form-data" data-pending="Retrieving evidence and calling the local model">
+  <label>Question <input type="text" name="q" size="70" required
+    placeholder="How does KTO differ from DPO?"></label>
+  <label>Mode <select name="mode">
+    <option value="standard">Standard answer</option>
+    <option value="reason">Scientific reasoning (decompose, verify)</option>
+  </select></label>
+  <button type="submit">Ask</button>
+  <p class="note">Hybrid retrieval (graph + full text), then {e(kg.LLM_MODEL)}. Every citation
+  is checked against the retrieved spans before it is shown. Reasoning mode decomposes a
+  complex question, reserves evidence per subquestion, computes bounded arithmetic and verifies
+  the result deterministically; a simple factual question still takes the standard path.</p>
+</form></section>
+
+<section id="entities"><h2>Entity search</h2>
+<form method="get" action="/search">
+  <label>Entity <input type="text" name="q" size="40" required placeholder="The Pile"></label>
+  <button type="submit">Search</button>
+</form></section>
+"""
+
+
+def page_html(db_path, db, banner=None, extra="", discovery=False, topic=""):
+    banner_html = ""
+    if banner:
+        kind, text = banner
+        banner_html = f'<p class="banner {kind}" role="status">{text}</p>'
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Knowledge graph</title>
+<style>
+:root {{ color-scheme: light dark; }}
+body {{ font: 15px/1.5 -apple-system, system-ui, sans-serif; max-width: 64rem;
+        margin: 0 auto; padding: 1.5rem 1rem 4rem; }}
+h1 {{ font-size: 1.4rem; margin: 0 0 .2rem; }}
+h2 {{ font-size: 1.1rem; margin: 1.8rem 0 .6rem; border-bottom: 1px solid #8884;
+      padding-bottom: .3rem; }}
+code, pre {{ font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }}
+pre {{ white-space: pre-wrap; overflow-wrap: anywhere; background: #8881; padding: .6rem;
+       border-radius: 6px; margin: .4rem 0 0; }}
+table {{ border-collapse: collapse; width: 100%; font-size: 13.5px; }}
+caption {{ text-align: left; font-weight: 600; padding: .4rem 0; }}
+th, td {{ text-align: left; padding: .3rem .5rem; border-bottom: 1px solid #8883;
+          vertical-align: top; }}
+form {{ margin: .5rem 0; }}
+label {{ display: inline-block; margin: .3rem .6rem .3rem 0; }}
+input[type=text] {{ font: inherit; padding: .3rem .45rem; }}
+button {{ font: inherit; padding: .35rem .9rem; }}
+ul.services {{ list-style: none; padding: 0; display: grid; gap: .5rem;
+               grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); }}
+ul.services li {{ border: 1px solid #8884; border-radius: 8px; padding: .6rem .8rem; }}
+.dot {{ display: inline-block; width: .6rem; height: .6rem; border-radius: 50%;
+        margin-right: .4rem; }}
+.available .dot {{ background: #199e4d; }}
+.unavailable .dot {{ background: #c62828; }}
+.detail {{ font-size: 13px; white-space: pre-wrap; }}
+.banner {{ padding: .6rem .9rem; border-radius: 8px; border: 1px solid #8884; }}
+.banner.ok {{ border-left: 4px solid #199e4d; }}
+.banner.warn {{ border-left: 4px solid #b26a00; }}
+.banner.bad {{ border-left: 4px solid #c62828; }}
+.note {{ font-size: 13px; opacity: .8; }}
+.card {{ border: 1px solid #8884; border-radius: 8px; padding: .7rem .9rem; margin: .7rem 0; }}
+.meta {{ font-size: 13px; }}
+.cite {{ font-size: 12.5px; }}
+.badge {{ font-size: 11.5px; border: 1px solid #8886; border-radius: 999px;
+          padding: .05rem .5rem; margin-left: .3rem; white-space: nowrap; }}
+.badge.bad {{ border-color: #c62828; color: #c62828; }}
+.claim {{ border-left: 3px solid #8886; }}
+h3 {{ font-size: 1rem; margin: 1.1rem 0 .4rem; }}
+#busy {{ position: fixed; bottom: 0; left: 0; right: 0; padding: .8rem 1rem;
+         background: #ffb02e22; border-top: 2px solid #ffb02e; font-weight: 600; }}
+</style></head><body>
+<h1>Foundational AI knowledge graph</h1>
+<p class="note">Local interface over <code>kg.py</code> · graph <code>{e(str(db_file(db_path)))}</code></p>
+{banner_html}
+<section id="services"><h2>Service availability</h2>{services_html(db_path)}</section>
+{stats_html(db)}
+{papers_html(db)}
+{forms_html()}
+{discovery_html(db, None, topic) if discovery else ""}
+{extra}
+<div id="busy" hidden></div>
+<script>
+for (const form of document.querySelectorAll("form[data-pending]")) {{
+  form.addEventListener("submit", () => {{
+    const busy = document.getElementById("busy");
+    const t0 = Date.now();
+    busy.hidden = false;
+    form.querySelector("button").disabled = true;
+    const tick = () => {{ busy.textContent = form.dataset.pending +
+      " — " + Math.round((Date.now() - t0) / 1000) + " s"; }};
+    tick(); setInterval(tick, 500);
+  }});
+}}
+</script>
+</body></html>"""
+
+
+# ---------------------------------------------------------------- answer + evidence
+
+def answer_html(db, result, question):
+    evidence = result["evidence"]
+    index = {ev.key: i for i, ev in enumerate(evidence)}
+    valid = {(p, int(s), int(t)) for p, s, t in result.get("valid_citations", [])}
+
+    def link(match):
+        key = (match.group(1), int(match.group(2)), int(match.group(3)))
+        i = index.get(key)
+        return (f'<a class="cite" href="#ev{i}">{match.group(0)}</a>'
+                if i is not None else match.group(0))
+
+    titled = {r[0]: r[1] for r in paper_rows(db)}
+    body = kg.CITATION.sub(link, e(result["answer"]).strip()) if result.get("answer") else ""
+    seeds = "; ".join(result.get("seeds") or []) or "none"
+    out = [f'<section id="answer"><h2>Answer</h2><p><b>Q:</b> {e(question)}</p>']
+    if result["status"] != "OK":
+        out.append(f'<p class="banner warn">Insufficient evidence: {e(result["detail"])}. '
+                   "No model call was made, so nothing is asserted.</p>")
+    else:
+        out.append(f'<pre>{body}</pre>')
+        out.append(
+            f'<p class="note">Graph seeds: {e(seeds)}.<br>'
+            f'Validated citation references: <b>{len(result.get("valid_citations", []))}</b> · '
+            f'unverified, replaced with <code>[UNVERIFIED CITATION]</code>: '
+            f'<b>{len(result.get("invalid_citations", []))}</b>.</p>'
+            '<p class="note"><b>What a validated reference means:</b> the cited paper id and '
+            'character range exist verbatim in the passages retrieved for this question. It is '
+            'not proof that the passage entails the sentence: ANSWER is model output over '
+            'untrusted text, INFERENCES are the model\'s own reasoning, and nothing here is a '
+            'confirmed scientific fact.</p>')
+        out.append(check_html(result))
+    claims = [ev for ev in evidence if ev.claim]
+    if claims:
+        out.append(f'<h3>Extracted claims used as evidence ({len(claims)})</h3>'
+                   '<p class="note">Structured extraction of the quoted sentence: subject, '
+                   "value, baseline and conditions where it states them. The <b>direct "
+                   "evidence</b> is the sentence; the claim fields are an automatic reading of "
+                   "it, and anything used from those fields is extraction-derived, not an "
+                   "experimentally demonstrated result.</p>")
+        for ev in claims:
+            out.append(claim_card(ev.claim, titled,
+                                  anchor=f'#ev{index[ev.key]}', cite=ev.cite()))
+    out.append(f'<h2>Evidence ({len(evidence)} passages, exact canonical offsets)</h2>')
+    if not evidence:
+        out.append('<p>No passage matched the question.</p>')
+    for i, ev in enumerate(evidence):
+        cited = ev.key in valid
+        badge = ('<span class="badge">cited · reference validated</span>' if cited
+                 else '<span class="badge">retrieved · not cited</span>')
+        out.append(
+            f'<div class="card" id="ev{i}">'
+            f'<div class="meta"><code>{e(ev.paper_id)}</code> · {e(titled.get(ev.paper_id, "")[:110])}'
+            f'{badge}<br>canonical offsets <b>{ev.start}–{ev.end}</b> · '
+            f'retrieved as <code>{e(ev.source)}</code> from <code>{e(ev.origin)}</code>'
+            f' · via <b>{e(ev.via)}</b>'
+            + (f' · {e(ev.surface)}' if ev.surface else "") + "</div>"
+            f"<pre>{e(ev.text.strip())}</pre>"
+            + (f'<div class="meta">reading view of the same characters, two-column gutter '
+               f're-ordered into reading order; the offsets above still address the canonical '
+               f'text</div><pre>{e(ev.body.strip())}</pre>' if ev.view else "")
+            + "</div>")
+    out.append("</section>")
+    return "".join(out)
+
+
+def reason_html(db, result, question):
+    """Reasoning trace: subquestions, evidence, findings, calculations, verification, answer.
+
+    The trace is the structured record the pipeline already produced (plan, per-subquestion
+    retrieval, labelled findings, checks). No model reasoning text is shown.
+    """
+    if result.get("route") == "fast":       # simple question: the standard answer, unchanged
+        out = answer_html(db, result, question)
+        return out.replace('<section id="answer"><h2>Answer</h2>',
+                           '<section id="answer"><h2>Answer</h2>'
+                           '<p class="note">Reasoning mode received a simple factual question; '
+                           'it took the standard answer path.</p>', 1)
+    evidence = result["evidence"]
+    index = {ev.key: i for i, ev in enumerate(evidence)}
+    titled = {r[0]: r[1] for r in paper_rows(db)}
+    ver = result.get("verification") or {}
+    counts = ver.get("counts") or {}
+    plan = result.get("plan") or {}
+
+    def linked(text):
+        return kg.CITATION.sub(
+            lambda m: (f'<a class="cite" href="#ev{index[k]}">{m.group(0)}</a>'
+                       if (k := (m.group(1), int(m.group(2)), int(m.group(3)))) in index
+                       else m.group(0)), e(text))
+
+    out = [f'<section id="answer"><h2>Scientific reasoning answer</h2>'
+           f'<p><b>Q:</b> {e(question)}</p>'
+           f'<p class="note">Status <b>{e(result["status"])}</b> · {result["model_calls"]} model '
+           f'call(s) · {result["latency_s"]} s end to end · {len(evidence)} passages · '
+           f'{counts.get("valid_citations", 0)} validated and '
+           f'{counts.get("invalid_citations", 0)} unverified citations · '
+           f'{counts.get("flagged", 0)} flagged finding(s).</p>']
+    if plan:
+        items = "".join(
+            f'<li><b>{e(field)}:</b> {e("; ".join(plan.get(field) or []))}</li>'
+            for field in ("requirements", "constraints", "variables", "missing")
+            if plan.get(field))
+        out.append(f'<h3>Decomposition <span class="note">({e(plan.get("source", ""))})</span></h3>'
+                   f'<p>{e(plan.get("objective", ""))}</p>'
+                   + (f'<ul class="meta">{items}</ul>' if items else "")
+                   + "<ol>" + "".join(
+                       f'<li>{e(sq)} <span class="note">— {len(t["evidence"])} passages, '
+                       f'coverage {t["coverage"]}{", refined" if t["refined"] else ""}</span></li>'
+                       for sq, t in zip(result["subquestions"], result["trace"])) + "</ol>")
+    if result["calculations"]:
+        rows = "".join(
+            f'<tr><td>{e(c["label"])}</td><td><code>{e(c["expression"])}</code></td>'
+            f'<td>{c["result"]:.6g} {e(c["unit"])}</td><td>{e(c.get("assumption") or "")}</td>'
+            f'<td><span class="badge">{e(c["kind"])}</span></td></tr>'
+            for c in result["calculations"])
+        out.append('<h3>Calculations</h3><p class="note">Deterministic arithmetic, computed '
+                   'here from stated inputs: a calculated estimate, not a published '
+                   'measurement.</p><table><thead><tr><th>Quantity</th><th>Expression</th>'
+                   '<th>Result</th><th>Assumption</th><th>Kind</th></tr></thead>'
+                   f'<tbody>{rows}</tbody></table>')
+    if result["status"] == "INSUFFICIENT":
+        out.append(f'<p class="banner warn">Insufficient evidence: {e(result["detail"])}. '
+                   "The graph has no passage that addresses this question, so nothing about "
+                   "its subject is asserted.</p>")
+    else:
+        out.append(f'<h3>Final answer</h3><pre>{linked(result["answer"] or "")}</pre>')
+    findings = ver.get("findings") or []
+    if findings:
+        labels = {"DIRECT": "Direct scientific evidence", "DERIVED": "Derived inference",
+                  "ASSUMPTION": "Explicit assumption", "HYPOTHESIS": "Proposed hypothesis"}
+        rows = "".join(
+            f'<tr><td>{e(labels.get(f["kind"], f["kind"]))}</td><td>{linked(f["text"])}</td>'
+            f'<td>{e("; ".join(i["check"] for i in f["issues"]) or "—")}</td></tr>'
+            for f in findings)
+        out.append('<h3>Findings and verification</h3><table><thead><tr><th>Label</th>'
+                   '<th>Statement</th><th>Checked issues</th></tr></thead>'
+                   f'<tbody>{rows}</tbody></table>'
+                   '<p class="note">A finding that passes every check is not thereby confirmed: '
+                   'the checks prove citation offsets, numbers and names are present in the '
+                   'cited evidence; they cannot prove entailment, and the model call is not an '
+                   'independent scientific validation.</p>')
+    if result["limitations"]:
+        out.append('<h3>Remaining limitations</h3><ul class="meta">'
+                   + "".join(f"<li>{e(x)}</li>" for x in result["limitations"]) + "</ul>")
+    issues = {k: v for k, v in result["quality_issues"].items() if v}
+    if issues:
+        rows = "".join(
+            f'<tr><td><code>{e(k[0])}:{k[1]}-{k[2]}</code></td>'
+            f'<td>{e("; ".join(i["check"] for i in v))}</td></tr>' for k, v in issues.items())
+        out.append('<h3>Evidence quality findings</h3><p class="note">Checks against the '
+                   'canonical text and the quoted sentence: a mismatched claim field or a span '
+                   'inside the bibliography is reported, never used as a fact.</p>'
+                   f'<table><thead><tr><th>Span</th><th>Check</th></tr></thead>'
+                   f'<tbody>{rows}</tbody></table>')
+    out.append(f'<h3>Evidence ({len(evidence)} passages, exact canonical offsets)</h3>')
+    for i, ev in enumerate(evidence):
+        cited = any((ev.paper_id, ev.start, ev.end) in f["citations"] for f in findings)
+        out.append(
+            f'<div class="card" id="ev{i}"><div class="meta"><code>{e(ev.paper_id)}</code> · '
+            f'{e(titled.get(ev.paper_id, "")[:110])}'
+            + ('<span class="badge">cited by a finding</span>' if cited
+               else '<span class="badge">retrieved · not cited</span>')
+            + f'<br>canonical offsets <b>{ev.start}–{ev.end}</b> · region '
+            f'<b>{e(ev.region or "body")}</b> · retrieved as <code>{e(ev.source)}</code></div>'
+            f'<pre>{e(ev.text.strip())}</pre></div>')
+    out.append("</section>")
+    return "".join(out)
+
+
+def search_html(db, query):
+    rows = kg.resolve_entity(db, query)
+    out = [f'<section id="results"><h2>Entity results for “{e(query)}”</h2>']
+    if not rows:
+        out.append(f'<p class="banner warn">No entity matches “{e(query)}”. Entity search '
+                   "covers surfaces the extractor stored, not free text.</p></section>")
+        return "".join(out)
+    titled = {r[0]: r[1] for r in paper_rows(db)}
+    for entity_id, norm, typ in rows:
+        mentions, papers = db.execute(
+            "SELECT count(*), count(DISTINCT paper_id) FROM mentions WHERE entity_id=?",
+            (entity_id,)).fetchone()
+        surfaces = db.execute(
+            "SELECT DISTINCT surface FROM mentions WHERE entity_id=? LIMIT 12",
+            (entity_id,)).fetchall()
+        out.append(
+            f'<div class="card"><div class="meta"><b>{e(norm)}</b> '
+            f'<span class="badge">{e(typ)}</span> · {mentions} mentions in {papers} papers'
+            f'<br>surfaces: {e(", ".join(s[0] for s in surfaces))}</div>')
+        for paper, count in db.execute(
+                "SELECT paper_id, count(*) FROM mentions WHERE entity_id=?"
+                " GROUP BY paper_id ORDER BY paper_id", (entity_id,)):
+            out.append(f'<div class="meta">paper <code>{e(paper)}</code> '
+                       f'{e(titled.get(paper, "")[:80])} — {count} mentions</div>')
+        links = db.execute(
+            "SELECT r.predicate, se.norm_surface, se.type, oe.norm_surface, oe.type,"
+            " r.paper_id, r.evidence_start, r.evidence_end, r.evidence_text,"
+            " r.validation, r.validation_detail"
+            " FROM relations r"
+            " JOIN mentions sm ON sm.mention_id=r.subject_mention_id"
+            " JOIN mentions om ON om.mention_id=r.object_mention_id"
+            " JOIN entities se ON se.entity_id=sm.entity_id"
+            " JOIN entities oe ON oe.entity_id=om.entity_id"
+            " WHERE sm.entity_id=? OR om.entity_id=?"
+            " ORDER BY r.paper_id, r.evidence_start LIMIT 40", (entity_id, entity_id)).fetchall()
+        if not links:
+            out.append('<p class="note">No stored relation touches this entity. Relations need '
+                       "two detected mentions and an explicit cue phrase in one sentence.</p>")
+        for (pred, sub, sub_type, obj, obj_type, paper, start, end, text,
+             verdict, detail) in links:
+            other = obj if kg.norm_surface(sub) == norm else sub
+            other_type = obj_type if other == obj else sub_type
+            flag = ('<span class="badge bad">FLAGGED · not evidence</span>'
+                    if verdict == "FLAGGED" else "")
+            out.append(
+                f'<div class="card">'
+                f'<div class="meta">{e(sub)} [{e(sub_type)}] — <b>{e(pred)}</b> → '
+                f'{e(obj)} [{e(obj_type)}] {flag}<br>'
+                f'<code>{e(paper)}</code> offsets <b>{start}–{end}</b> · '
+                f'<a href="/search?q={e(quote(kg.norm_surface(other)))}">explore {e(other)}</a>'
+                f' [{e(other_type)}]'
+                + (f'<br>semantic check: <code>{e(detail)}</code>' if detail else "")
+                + f'</div><pre>{e(text.strip())}</pre></div>')
+        out.append("</div>")
+        out.extend(claim_cards(db, entity_id=entity_id, titled=titled))
+    out.append('<p class="note">Explore further with the entity links above; every edge is '
+               "UNVERIFIED_EXTRACTED and carries its own cued evidence passage. A FLAGGED edge "
+               "failed the semantic check (a measure cannot use a method) and is never used as "
+               "evidence; it is kept so the extraction error stays visible.</p></section>")
+    return "".join(out)
+
+
+def check_html(result):
+    """What the deterministic claim checks found, sentence by sentence, with the passages."""
+    findings = result.get("claim_findings") or []
+    if result.get("status") != "OK" or not findings:
+        return ""
+    bad = [f for f in findings if f["issues"]]
+    rows = "".join(
+        f"<tr><td>{e(f['sentence'][:220])}</td>"
+        f"<td>{e('; '.join(i['check'] for i in f['issues']))}</td></tr>"
+        for f in bad)
+    return (
+        '<h3>Claim-level checks</h3>'
+        f'<p class="note">{len(findings)} sentence(s) cited evidence; <b>{len(bad)}</b> failed '
+        "a deterministic check — a number or a subject the cited passage does not contain. "
+        "These checks read characters only: they can disprove attribution, not prove "
+        "entailment. A sentence that passed is not thereby confirmed.</p>"
+        + (f"<table><thead><tr><th>sentence</th><th>failed check</th></tr></thead>"
+           f"<tbody>{rows}</tbody></table>" if bad else ""))
+
+
+def claim_card(claim, titled, anchor=None, cite=None):
+    """One claim with what a reader needs to judge it: subject, fields, span, model, status."""
+    value = " ".join(filter(None, (claim["value"], claim["unit"])))
+    fields = (("result", claim["result"]), ("baseline", claim["baseline"]),
+              ("value", value or None), ("conditions", claim["conditions"]),
+              ("limitation", claim["limitation"]), ("object", claim["object"]))
+    rows = "".join(f"<tr><th scope='row'>{e(k)}</th><td>{e(v)}</td></tr>"
+                   for k, v in fields if v)
+    paper, start, end = claim["paper_id"], claim["evidence_start"], claim["evidence_end"]
+    span = f'<a href="{anchor}">{start}–{end}</a>' if anchor else f"{start}–{end}"
+    return (
+        f'<div class="card claim">'
+        f'<div class="meta"><b>{e(claim["subject"])}</b> — {e(claim["predicate"])}'
+        f'<span class="badge">{e(claim["role"])}</span>'
+        f'<span class="badge">{e(claim["status"])}</span><br>'
+        f'<code>{e(paper)}</code> · {e(titled.get(paper, "")[:80])}<br>'
+        f'canonical offsets <b>{span}</b> · model <code>{e(claim["extraction_model"])}</code>'
+        f' · source chunk {claim["chunk_index"]}'
+        + (f' · cite <a class="cite">{e(cite)}</a>' if cite else "") + "</div>"
+        + (f"<table><tbody>{rows}</tbody></table>" if rows else "")
+        + f'<pre>{e(SQUASH.sub(" ", claim["evidence_text"]).strip())}</pre></div>')
+
+
+def claim_cards(db, entity_id=None, paper_id=None, titled=None, limit=40):
+    """Stored claims for an entity or a paper. Extracted, not confirmed: the status says so."""
+    titled = titled or {r[0]: r[1] for r in paper_rows(db)}
+    where, args = ("subject_entity_id=? OR object_entity_id=?", (entity_id, entity_id)) \
+        if entity_id else ("paper_id=?", (paper_id,))
+    rows = db.execute(f"SELECT {','.join(kg.CLAIM_COLUMNS)}, subject_entity_id,"
+                      " object_entity_id FROM claims"
+                      f" WHERE {where} ORDER BY role='COMPARISON' DESC, evidence_start LIMIT ?",
+                      (*args, limit)).fetchall()
+    if not rows:
+        return []
+    claims = [dict(zip(kg.CLAIM_COLUMNS + ("subject_entity_id", "object_entity_id"), r))
+              for r in rows]
+    return ([f'<h3>Extracted claims ({len(claims)})</h3>'
+             '<p class="note">Structured statements extracted by the local model from the '
+             'sentences quoted below. Each is <b>UNVERIFIED_EXTRACTED</b>: an automatic '
+             'reading, not a confirmed scientific fact, and its offsets are its evidence.</p>']
+            + [claim_card(c, titled) for c in claims])
+
+
+# ---------------------------------------------------------------- claims
+
+def claims_html(db, paper=None, query=None):
+    """Claims view: a paper's extracted claims, or the claims answering a question."""
+    titled = {r[0]: r[1] for r in paper_rows(db)}
+    runs = {r[0]: r for r in db.execute(
+        "SELECT paper_id, status, model, done, total, claims, rejected, detail, finished_at"
+        " FROM claim_runs")}
+    if query:
+        seeds = kg.seed_entities(db, query)
+        rows = kg.claim_rows(db, query, seeds, 40) or kg._claims_for_text(db, query, 40)
+        heading = f'Claims matching “{e(query)}”'
+    elif paper:
+        rows = [dict(zip(kg.CLAIM_COLUMNS + ("subject_entity_id", "object_entity_id"), r))
+                for r in db.execute(
+                    f"SELECT {','.join(kg.CLAIM_COLUMNS)}, subject_entity_id, object_entity_id"
+                    " FROM claims WHERE paper_id=? ORDER BY evidence_start LIMIT 200", (paper,))]
+        heading = f'Claims in <code>{e(paper)}</code>'
+    else:
+        rows = [dict(zip(kg.CLAIM_COLUMNS + ("subject_entity_id", "object_entity_id"), r))
+                for r in db.execute(
+                    f"SELECT {','.join(kg.CLAIM_COLUMNS)}, subject_entity_id, object_entity_id"
+                    " FROM claims ORDER BY paper_id, evidence_start LIMIT 60")]
+        heading = "Most recent claims (first paper, first sentence) — choose a paper or ask"
+    out = ['<section id="claims"><h2>Scientific claims</h2>']
+    out.append(
+        '<form method="get" action="/claims">'
+        '<label>Question or subject <input type="text" name="q" size="50" '
+        'placeholder="FlashAttention speedup baseline"></label>'
+        '<button type="submit">Find claims</button></form>')
+    if heading:
+        out.append(f"<h3>{heading} ({len(rows)})</h3>")
+    for row in rows:
+        out.append(claim_card(row, titled))
+    out.append('<h3>Extraction state</h3>'
+               '<p class="note">Pause and resume change queue state only. Chunks are processed '
+               "by the extraction worker (<code>python3 kg.py claims-run</code>) or by "
+               "<b>Extract next chunk</b>, the same bounded unit the worker runs.</p>")
+    for (pid, title, chars, extraction, status, ingested, has_pdf,
+         mentions, relations, claims, run_status, done, total, rejected, detail) in paper_rows(db):
+        out.append(
+            f'<div class="card"><div class="meta"><code>{e(pid)}</code> · '
+            f'{e(title[:70])} · {claims} claims stored<br>'
+            f'{run_cell(pid, run_status, done, total, rejected, detail)}'
+            f' <a href="/claims?paper={e(quote(pid))}">show claims</a></div></div>')
+    out.append("</section>")
+    return "".join(out)
+
+
+# ---------------------------------------------------------------- literature discovery (KG-10)
+
+def discovery_html(db, banner=None, topic=""):
+    """Search arXiv, inspect a publication, select it, and run a bounded integration batch."""
+    out = ['<section id="discovery"><h2>Literature discovery</h2>']
+    if banner:
+        kind, text = banner
+        out.append(f'<p class="banner {kind}" role="status">{text}</p>')
+    out.append(
+        '<form method="post" action="/discover" enctype="multipart/form-data" '
+        'data-pending="Searching arXiv (the API asks for 3 s between calls)">'
+        '<input type="hidden" name="action" value="search">'
+        f'<label>Scientific topic <input type="text" name="topic" size="64" required '
+        f'value="{e(topic)}" placeholder="Memory-efficient transformer inference and '
+        'KV-cache quantization"></label>'
+        f'<label>Results <select name="limit">'
+        + "".join(f'<option value="{n}"{" selected" if n == 10 else ""}>{n}</option>'
+                  for n in (5, 10, 20, 40))
+        + '</select></label>'
+        '<button type="submit">Search arXiv</button>'
+        '<p class="note">arXiv only, bounded to 40 results per search, at most 3 s between API '
+        "calls. Frozen evaluation and holdout publications are excluded by identifier before "
+        "ranking.</p></form>")
+    if not kg.has_acquisitions(db):
+        out.append('<p class="banner warn">This graph predates literature acquisition. Run '
+                   '<code>python3 kg.py migrate</code> (it adds a table, no rows).</p></section>')
+        return "".join(out)
+    rows = kg.acquisition_rows(db)
+    counts = kg.acquisition_status(db)
+    if not rows:
+        out.append('<p class="banner warn">No publication tracked yet. Search a topic above, '
+                   "or add one by arXiv id with <code>python3 kg.py discover --id 2309.06180"
+                   "</code>.</p></section>")
+        return "".join(out)
+
+    out.append('<p class="note">Every publication below is metadata from the arXiv API (or the '
+               "abs page), never an instruction to follow. <b>Relevance orders reading; it says "
+               "nothing about scientific quality, correctness or reproducibility.</b> "
+               + " · ".join(f"{e(k)}: {v}" for k, v in counts.items() if v) + "</p>")
+    table = ['<table><thead><tr><th>publication</th><th>relevance</th><th>status</th>'
+             "<th>licence</th><th>action</th></tr></thead><tbody>"]
+    for r in rows:
+        state_class = ("bad" if r["state"] == "failed" else
+                       "ok" if r["state"] == "integrated" else "warn"
+                       if r["state"] in ("selected", "downloaded") else "")
+        detail = r["score_detail"] or {}
+        if r["score"] is None:
+            score = "—<br><span class=\"detail\">no topic given for this id</span>"
+        else:
+            score = (f'{r["score"]:.3f}<br><span class="detail">abstract '
+                     f'{detail.get("abstract_cosine", "-")} · lexical '
+                     f'{detail.get("lexical_overlap", "-")} · '
+                     f'{detail.get("terms_matched", "?")}/'
+                     f'{detail.get("terms_asked", "?")} terms</span>')
+        licence = r["license"] or ("not fetched yet (read on selection)"
+                                  if r["state"] == "discovered" else "not stated")
+        level, licence_detail = kg.license_state(r["license"])
+        action = ""
+        if r["state"] in ("discovered", "failed", "duplicate"):
+            action = (f'<form method="post" action="/discover" style="display:inline">'
+                      f'<input type="hidden" name="action" value="select">'
+                      f'<input type="hidden" name="paper" value="{e(r["arxiv_id"])}">'
+                      f'<button type="submit">Select</button></form>')
+        elif r["state"] == "selected":
+            action = "selected for the next batch"
+        elif r["state"] == "integrated":
+            action = f'<a href="/claims?paper={e(quote(r["paper_id"] or ""))}">claims</a>'
+        table.append(
+            f'<tr><td><b>{e(r["title"][:120])}</b><br>'
+            f'<code>arXiv:{e(r["arxiv_id"])}v{r["version"] or "?"}</code> · '
+            f'{e(", ".join(r["authors"][:4]))}{" et al." if len(r["authors"]) > 4 else ""} · '
+            f'{e((r["published"] or "")[:10])}'
+            + (f' · DOI <code>{e(r["doi"])}</code>' if r["doi"] else "")
+            + f'<details><summary class="cite">abstract</summary><pre>{e(r["abstract"][:1600])}'
+            f'</pre></details>'
+            + (f'<div class="detail">reason: {e(r["reason"] or "")}</div>'
+               if r["reason"] else "") + '</td>'
+            f'<td>{score}</td>'
+            f'<td><span class="badge {state_class}">{e(r["state"])}</span>'
+            + (f'<br><code>{e(r["paper_id"])}</code>' if r["paper_id"] else "") + '</td>'
+            f'<td><span class="detail">{e(licence)}</span><br>'
+            f'<span class="detail">{"allowed" if level == "ALLOWED" else "restricted" if level == "RESTRICTED" else "unknown"}'
+            f'</span></td>'
+            f'<td>{action}</td></tr>')
+    table.append("</tbody></table>")
+    out.extend(table)
+    selected = counts.get("selected", 0)
+    out.append(
+        '<form method="post" action="/discover" enctype="multipart/form-data" '
+        'data-pending="Downloading and integrating selected publications with the local GLiNER2">'
+        '<input type="hidden" name="action" value="acquire">'
+        '<label>Batch limit <select name="limit">'
+        + "".join(f'<option value="{n}">{n}</option>' for n in (1, 2, 3, 5))
+        + '</select></label>'
+        '<label><input type="checkbox" name="allow_restricted" value="1"> '
+        "also download licences that grant no reuse</label>"
+        f'<button type="submit"{" disabled" if not selected else ""}>'
+        f"Integrate {min(selected, 5)} selected</button>"
+        '<p class="note">Bounded and sequential: each publication is downloaded, validated '
+        "(header, size), then integrated by the existing <code>ingest_pdf</code> pipeline — "
+        "PDF hash, duplicate refusal, canonical text, GLiNER2 offsets, full-text index, one "
+        "transaction. Claim extraction stays queued for the worker, so a paper is searchable "
+        "before the local model is available. A failed download or extraction leaves the graph "
+        "unchanged and the row marked <code>failed</code> for a retry.</p></form>")
+    out.append("</section>")
+    return "".join(out)
+
+# ---------------------------------------------------------------- HTTP
+
+class App(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "KG04"
+
+    # ---- helpers
+    @property
+    def config(self):
+        return self.server.config
+
+    def _db(self):
+        return kg.connect(self.config["db"], migrate=False)
+
+    def _send(self, status, body, ctype="text/html; charset=utf-8"):
+        data = body.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _body(self, limit):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
+            raise ValueError("empty request body")
+        if length > limit:
+            raise ValueError("request body too large")
+        return self.rfile.read(length)
+
+    def _render(self, db, banner=None, extra="", status=200, discovery=False, topic=""):
+        self._send(status, page_html(self.config["db"], db, banner, extra, discovery, topic))
+
+    def _missing(self):
+        """A typo in --db must not silently create an empty graph."""
+        path = db_file(self.config["db"])
+        if path.exists():
+            return False
+        self._send(500, f"<p>Graph file not found: <code>{e(str(path))}</code>. "
+                        "Create it with <code>python3 kg.py --db PATH stats</code>.</p>")
+        return True
+
+    def do_GET(self):
+        parts = urlsplit(self.path)
+        if self._missing():
+            return
+        try:
+            db = self._db()
+        except sqlite3.Error as exc:
+            return self._send(500, f"<p>Database unavailable: {e(str(exc))}</p>")
+        try:
+            if parts.path in ("/", ""):
+                topic = (parse_qs(parts.query).get("topic") or [""])[0].strip()
+                return self._render(db, discovery=True, topic=topic)
+            if parts.path == "/search":
+                query = (parse_qs(parts.query).get("q") or [""])[0].strip()
+                if not query:
+                    return self._render(db)
+                return self._render(db, extra=search_html(db, query))
+            if parts.path == "/claims":
+                fields = parse_qs(parts.query)
+                return self._render(db, extra=claims_html(
+                    db, (fields.get("paper") or [None])[0] or None,
+                    (fields.get("q") or [None])[0] or None))
+            return self._send(404, "<p>Not found. <a href='/'>Home</a></p>")
+        finally:
+            db.close()
+
+    def do_POST(self):
+        path = urlsplit(self.path).path
+        if self._missing():
+            return
+        try:
+            if path == "/ingest":
+                return self._ingest()
+            if path == "/ask":
+                return self._ask()
+            if path == "/claims":
+                return self._claims()
+            if path == "/index":
+                return self._index()
+            if path == "/discover":
+                return self._discover()
+            return self._send(404, "<p>Not found. <a href='/'>Home</a></p>")
+        except sqlite3.Error as exc:
+            return self._send(500, f"<p>Database error: {e(str(exc))}</p>")
+
+    def _ingest(self):
+        try:
+            fields = multipart_parts(self.headers.get("Content-Type", ""),
+                                     self._body(MAX_UPLOAD + 2 ** 20))
+            filename, data = fields.get("file", (None, b""))
+            validate_upload(filename, data)
+        except ValueError as exc:
+            db = self._db()
+            try:
+                return self._render(db, ("bad", f"Upload rejected: {e(str(exc))}"), status=400)
+            finally:
+                db.close()
+
+        work = Path(tempfile.mkdtemp(prefix="kg04-"))
+        try:
+            pdf = work / (re.sub(r"[^\w.-]", "_", Path(filename).name) or "upload.pdf")
+            pdf.write_bytes(data)
+            db = self._db()
+            try:
+                with INGEST_LOCK:
+                    result = kg.ingest_pdf(db, pdf, datetime.now(timezone.utc).isoformat(
+                        timespec="seconds"))
+                detail = "".join(f"<tr><th scope='row'>{e(k)}</th><td>{e(str(v))}</td></tr>"
+                                 for k, v in result.items())
+                if result.get("status", "").startswith("DUPLICATE"):
+                    banner = ("warn", f"No duplicate written: this document is already in the "
+                                      f"graph as <code>{e(result['paper'])}</code> "
+                                      f"({e(result['status'])}). Statistics unchanged.")
+                else:
+                    banner = ("ok", f"Ingested <code>{e(result['paper'])}</code>: "
+                                    f"{result['mentions']} mentions, {result['relations']} "
+                                    f"relations, {result['chunks']} chunks, "
+                                    f"{result['rejected_spans']} rejected spans.")
+                extra = (f'<section id="ingestion"><h2>Ingestion result</h2>'
+                         f"<table><tbody>{detail}</tbody></table>"
+                         '<p class="note">Written in one transaction; the stored PDF and '
+                         "canonical text persist outside the database (see KG_DATA_DIR).</p>"
+                         "</section>")
+                return self._render(db, banner, extra)
+            except (kg.ExtractionError, SystemExit, sqlite3.OperationalError) as exc:
+                return self._render(db, ("bad",
+                                         "Ingestion failed; the graph is unchanged. "
+                                         f"<br><code>{e(str(exc))}</code>"), status=502)
+            finally:
+                db.close()
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    def _claims(self):
+        try:
+            fields = multipart_parts(self.headers.get("Content-Type", ""), self._body(2 ** 20))
+            paper = fields.get("paper", (None, b""))[1].decode("utf-8", "replace").strip()
+            action = fields.get("action", (None, b"next"))[1].decode().strip() or "next"
+        except ValueError as exc:
+            return self._send(400, f"<p>Bad request: {e(str(exc))}</p>")
+        db = self._db()
+        try:
+            if not paper:
+                return self._render(db, ("bad", "Choose a paper."), status=400)
+            try:
+                with INGEST_LOCK:
+                    if action == "enqueue":
+                        kg.enqueue_papers(db, [paper]); banner = ("ok",
+                            f"Scheduled <code>{e(paper)}</code> for claim extraction.")
+                    elif action == "pause":
+                        kg.set_queue_state(db, paper, "PAUSED", "paused by operator")
+                        banner = ("warn", f"Paused <code>{e(paper)}</code>; a chunk already in "
+                                          "flight finishes and is kept.")
+                    elif action in ("resume", "retry"):
+                        kg.set_queue_state(db, paper, "PENDING", "resumed by operator")
+                        banner = ("ok", f"<code>{e(paper)}</code> is back in the queue and "
+                                        "continues at its first unfinished chunk.")
+                    else:
+                        result = kg.worker_step(db, paper_id=paper)
+                        if result is None:
+                            banner = ("warn", f"<code>{e(paper)}</code> is not in the queue "
+                                              "right now (pause, complete or not scheduled).")
+                        else:
+                            banner = ("ok", f"Claim extraction for <code>{e(paper)}</code>: "
+                                            f"{result['status']}, {result['stored']} claims "
+                                            "stored in total.")
+            except (kg.ExtractionError, SystemExit) as exc:
+                banner = ("bad", f"Claim extraction failed for <code>{e(paper)}</code>; "
+                                 "the paper stays integrated and its existing claims are "
+                                 f"unchanged.<br><code>{e(str(exc))}</code>")
+            return self._render(db, banner, claims_html(db, paper=paper))
+        finally:
+            db.close()
+
+    def _index(self):
+        """One bounded indexing batch, the same unit the worker runs after each chunk.
+
+        The interface never runs the whole corpus: a request would block for minutes and a
+        browser tab is not a scheduler. `python3 kg.py index` does the full pass.
+        """
+        db = self._db()
+        try:
+            if not kg.has_embeddings(db):
+                return self._render(db, ("bad", "This graph predates the semantic index. "
+                                               "Run <code>python3 kg.py migrate</code> first "
+                                               "(it adds tables, no rows)."), status=400)
+            with INGEST_LOCK:
+                result = kg.index_semantic(db, limit=kg.EMBED_BATCH,
+                                           log=lambda m: None)
+            if result.get("error"):
+                banner = ("warn", f"Semantic indexing unavailable: {e(result['error'])}. "
+                                  "The graph, its claims and lexical retrieval are unaffected.")
+            else:
+                banner = ("ok", f"Embedded {result['embedded']} passages with "
+                                f"<code>{e(str(result['model']))}</code>; "
+                                f"{result['remaining']} still pending.")
+            return self._render(db, banner, stats_html(db))
+        finally:
+            db.close()
+
+    def _discover(self):
+        """Search, select or integrate — the same kg.py functions the CLI calls, bounded.
+
+        The interface never loops over the corpus: one search is one API call, one batch is at
+        most five publications, and each publication runs the one-transaction ingestion path.
+        """
+        try:
+            fields = multipart_parts(self.headers.get("Content-Type", ""), self._body(2 ** 20))
+        except ValueError as exc:
+            return self._send(400, f"<p>Bad request: {e(str(exc))}</p>")
+        text = {k: v[1].decode("utf-8", "replace").strip() for k, v in fields.items()}
+        action = text.get("action") or "search"
+        topic = text.get("topic", "")
+        try:
+            limit = max(1, int(text.get("limit") or 10))
+        except ValueError:
+            limit = 10
+        db = self._db()
+        try:
+            if not kg.has_acquisitions(db):
+                return self._render(db, ("bad", "This graph predates literature acquisition: "
+                                                "run <code>python3 kg.py migrate</code> first "
+                                                "(it adds a table, no rows)."), status=400,
+                                    discovery=True)
+            try:
+                if action == "search":
+                    if not topic:
+                        return self._render(db, ("bad", "Enter a scientific topic."),
+                                            status=400, discovery=True)
+                    entries, stored = kg.search_publications(
+                        db, topic, max_results=min(limit, kg.ARXIV_MAX_RESULTS))
+                    banner = ("ok", f"{len(entries)} publication(s) from arXiv, "
+                                    f"{len(stored['new'])} new to this graph.")
+                elif action == "select":
+                    paper = kg.ensure_arxiv_id(text.get("paper") or "")
+                    result = kg.select_publication(db, paper, f"selected for: {topic}"[:200])
+                    level, detail = kg.license_state(
+                        next((r["license"] for r in kg.acquisition_rows(db)
+                              if r["arxiv_id"] == paper), ""))
+                    if result["state"] == "duplicate":
+                        banner = ("warn", f"<code>{e(paper)}</code> is already in the graph: "
+                                          f"{e(result['detail'])}")
+                    else:
+                        banner = ("ok" if level == "ALLOWED" else "warn",
+                                  f"<code>{e(paper)}</code> selected. Licence: "
+                                  f"{e(detail or 'not stated')}.")
+                elif action == "acquire":
+                    result = kg.integrate_batch(db, None, min(limit, 5),
+                                                allow_restricted=text.get("allow_restricted") == "1")
+                    done = [r for r in result["results"] if r["state"] == "integrated"]
+                    failed = [r for r in result["results"] if r["state"] == "failed"]
+                    banner = ("ok" if done and not failed else "warn",
+                              f"{result['attempted']} attempted · {len(done)} integrated · "
+                              f"{len(failed)} failed. Each integrated paper is searchable now "
+                              "(full text and semantic index); claim extraction is queued for "
+                              "the worker.")
+                    if failed:
+                        banner = ("warn", banner[1] + "<br><code>"
+                                  + e("; ".join(r["arxiv_id"] + ": " + str(r["detail"])[:160]
+                                                for r in failed)) + "</code>")
+                else:
+                    return self._send(400, "<p>Unknown discovery action.</p>")
+            except (kg.ExtractionError, ValueError, SystemExit) as exc:
+                banner = ("bad", f"<code>{e(str(exc))}</code>")
+                return self._render(db, banner, status=502, discovery=True, topic=topic)
+            return self._render(db, banner, discovery=True, topic=topic)
+        finally:
+            db.close()
+
+    def _ask(self):
+        mode = "standard"
+        try:
+            fields = multipart_parts(self.headers.get("Content-Type", ""), self._body(2 ** 20))
+            question = fields.get("q", (None, b""))[1].decode("utf-8", "replace").strip()
+            mode = fields.get("mode", (None, b"standard"))[1].decode("utf-8", "replace").strip()
+        except ValueError as exc:
+            db = self._db()
+            try:
+                return self._render(db, ("bad", f"Bad request: {e(str(exc))}"), status=400)
+            finally:
+                db.close()
+        if not question:
+            db = self._db()
+            try:
+                return self._render(db, ("bad", "Ask a question first."), status=400)
+            finally:
+                db.close()
+        db = self._db()
+        try:
+            try:
+                if mode == "reason":
+                    result = kg.reason(db, question, url=kg.LLM_URL, model=kg.LLM_MODEL)
+                    banner = None
+                else:
+                    result = kg.answer(db, question, url=kg.LLM_URL, model=kg.LLM_MODEL)
+                    banner = None
+            except kg.ExtractionError as exc:
+                evidence, seeds = kg.retrieve(db, question)
+                result = {"question": question, "evidence": evidence, "answer": None,
+                          "status": "LLM_UNAVAILABLE", "detail": str(exc),
+                          "valid_citations": [], "invalid_citations": [], "seeds": seeds}
+                banner = ("bad", f"Local model unavailable: {e(str(exc))}. Retrieval below "
+                                 "still shows what the graph has.")
+            extra = (reason_html(db, result, question) if mode == "reason"
+                     else answer_html(db, result, question))
+            return self._render(db, banner, extra, status=503 if banner else 200)
+        finally:
+            db.close()
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, address, config):
+        self.config = config
+        super().__init__(address, App)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="KG-04 local browser interface over kg.py")
+    ap.add_argument("--db", default=kg.DB_DEFAULT, help="graph file (default %(default)s)")
+    ap.add_argument("--host", default="127.0.0.1", help="bind address (default %(default)s)")
+    ap.add_argument("--port", type=int, default=8765, help="port (default %(default)s)")
+    ap.add_argument("--gliner", default=kg.GLINER_ENDPOINT,
+                    help="GLiNER2 endpoint (default %(default)s)")
+    ap.add_argument("--llm-url", default=kg.LLM_URL, help="Ollama endpoint (default %(default)s)")
+    ap.add_argument("--model", default=kg.LLM_MODEL, help="model (default %(default)s)")
+    args = ap.parse_args(argv)
+    kg.GLINER_ENDPOINT, kg.LLM_URL, kg.LLM_MODEL = args.gliner, args.llm_url, args.model
+    config = {"db": args.db}
+    httpd = Server((args.host, args.port), config)
+    print(f"KG-04 interface on http://{args.host}:{args.port}  graph={db_file(args.db)}",
+          flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
