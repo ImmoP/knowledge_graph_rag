@@ -270,6 +270,29 @@ is the existing `ingest_pdf()` path, so no second pipeline, schema or service ex
   unsupported (5 findings flagged) — reported as such rather than claimed as a quality gain.
   `KG_10_ACQUISITION_REPORT.md`.
 
+## KG-11 — gap-driven knowledge acquisition and bounded solving (implemented)
+
+`kg.py solve` connects the existing components into one bounded loop: `reason()` produces an
+initial result; at most five actionable gaps are derived from its plan/synthesis missing lists,
+deterministic term/coverage checks and conflicts, each classified as existing evidence not
+retrieved, insufficient evidence in the graph, unresolved model reasoning, required external
+implementation/hardware information (e.g. a named GPU or VRAM figure), or unknown. Each gap is
+searched against the existing graph first; only gaps that search does not close go to targeted
+arXiv discovery, and acquisition happens only for ids explicitly authorised by the operator.
+After integration, reasoning re-runs on the same question and the result reports which gaps
+were addressed, remain unresolved or cannot be evaluated. Defaults: 2 iterations, 5 gaps, 3
+acquired publications, 20 model calls, 600 s. Preview (`solve` without `--acquire-id`) is
+read-only: it reports candidates and acquires nothing.
+
+Supporting changes: `kg.py config` prints resolved settings, ambient overrides and boundary
+state; an incomplete protected registry set fails closed; `auto_calculations()` now parses
+`4B`/`4 billion parameters`/`4B-parameter language model` and adds theoretical weight and
+generic uniform-layer KV-cache storage (MHA/GQA/MQA via `num_kv_heads`, with explicit
+assumptions and COMPUTED labels); the two-column reading view and semantic target filter now
+index and quote merged-column sentences instead of discarding them under the raw whitespace
+filter; canonical offsets and provenance remain unchanged. Detailed results, before/after
+outputs and limitations are in `KG_11_IMPLEMENTATION_REPORT.md`.
+
 ## Verified production baseline (2026-12-15, read-only)
 
 10 publications; 2,907 entities; 7,897 mentions; 83 relations; 880 unique persisted claims
@@ -299,5 +322,5 @@ Product work only; no new capability:
 - Documentation is `README.md`, `docs/ARCHITECTURE.md`, `docs/QUICKSTART.md`.
 - The worker model-provenance fix is committed with its regression tests.
 
-Out of scope and not done: KG-11, model training or replacement, a new database, corpus
+Out of scope and not done: model training or replacement, a new database, corpus
 reprocessing, holdout access, a new research programme, new abstractions.

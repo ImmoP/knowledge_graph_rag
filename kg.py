@@ -61,6 +61,22 @@ _DB_NAME = "knowledge_graph.sqlite3"
 CONFIG_FILE = Path(os.environ.get("KG_CONFIG_FILE") or ROOT / "kg.local.env").expanduser()
 
 
+def _local_config_values(path=CONFIG_FILE):
+    """KEY=VALUE pairs in the local config file, independent of the process environment."""
+    if not Path(path).exists():
+        return {}
+    values = {}
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key, value = key.strip(), value.strip().strip("'\"")
+        if key:
+            values[key] = value
+    return values
+
+
 def load_local_config(path=CONFIG_FILE, environ=None):
     """Fill unset settings from the git-ignored `kg.local.env` (`KEY=VALUE` lines).
 
@@ -68,16 +84,9 @@ def load_local_config(path=CONFIG_FILE, environ=None):
     override one setting for one run without editing it. Missing file is not an error.
     """
     environ = os.environ if environ is None else environ
-    if not Path(path).exists():
-        return {}
     loaded = {}
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        key, value = key.strip(), value.strip().strip("'\"")
-        if key and key not in environ:
+    for key, value in _local_config_values(path).items():
+        if key not in environ:
             environ[key] = value
             loaded[key] = value
     return loaded
@@ -1515,10 +1524,12 @@ def _collect_ids(node, out):
 
 
 def protected_arxiv_ids():
-    """The frozen evaluation/holdout ids, and whether the registries were found at all.
+    """The frozen evaluation/holdout ids, and whether every required registry was found.
 
     The registries are private: they live in the data directory (`KG_DATA_DIR`), not in this
-    repository, so a checkout on its own cannot see them. Returns `(ids, known)`.
+    repository, so a checkout on its own cannot see them. Returns `(ids, known)`. An incomplete
+    set of registries fails closed: `known` is False and the boundary refuses every id rather
+    than silently enforcing only the registries that happen to be readable.
     """
     if not _PROTECTED:
         ids, found = set(), 0
@@ -1527,16 +1538,45 @@ def protected_arxiv_ids():
                 path = base / rel
                 if not path.exists():
                     continue
+                try:
+                    raw = set()
+                    _collect_ids(json.loads(path.read_text(encoding="utf-8")), raw)
+                except (OSError, ValueError):
+                    break         # incomplete registry: leave the boundary closed
                 found += 1
-                raw = set()
-                _collect_ids(json.loads(path.read_text(encoding="utf-8")), raw)
                 for value in raw:
                     m = ARXIV_ID.search(value)
                     if m:
                         ids.add(m.group(1))
                 break
-        _PROTECTED.append((frozenset(ids), found > 0))
+        complete = found == len(PROTECTED_REGISTRIES)
+        _PROTECTED.append((frozenset(ids) if complete else frozenset(), complete))
     return _PROTECTED[0]
+
+
+def config_report():
+    """Resolved runtime settings, explicit ambient overrides and the protected boundary.
+
+    Reads the local config file and the environment without opening or mutating the graph.
+    """
+    file_values = _local_config_values(CONFIG_FILE)
+    ambient = [f"{k}: ambient {os.environ[k]!r} overrides {Path(CONFIG_FILE).name} {v!r}"
+               for k, v in file_values.items()
+               if k in os.environ and os.environ[k] != v]
+    ids, known = protected_arxiv_ids()
+    db_path = Path(DB_DEFAULT).expanduser()
+    return {
+        "data_dir": str(DATA_DIR),
+        "db": str(db_path),
+        "db_exists": db_path.exists(),
+        "llm_url": LLM_URL,
+        "llm_model": LLM_MODEL,
+        "local_config": str(CONFIG_FILE),
+        "ambient_overrides": ambient,
+        "protected_ids": len(ids),
+        "protected_known": known,
+        "protected_registries_required": len(PROTECTED_REGISTRIES),
+    }
 
 
 def is_protected(arxiv_id):
@@ -2356,26 +2396,42 @@ def split_columns(text, gutter=None):
         else:
             groups.append([pos])
     # A short passage has few lines, so one gutter per line is already a column break; a long
-    # one needs the break repeated along most of its lines before it means anything.
+    # one needs the break repeated along most of its lines before it means anything. A single
+    # stray run in a short span can be the right column's line-wrap gap, not the column break,
+    # so a short span falls back to the document's gutter position when one is known.
     band = max(groups, key=lambda g: sum(votes[p] for p in g))
     filled = len([l for l in lines if l.strip()])
-    if sum(votes[p] for p in band) < max(1, min(3, filled - 1), 0.4 * filled):
-        # Too few gutter lines in this passage to be sure on their own: fall back to the
-        # column position the whole document uses, widened by the columns' ragging.
-        if gutter is None or not any(abs(p - gutter) <= 8 for p in votes):
-            return text
-        lo, hi = gutter - 8, gutter + 8
-    else:
+    band_votes = sum(votes[p] for p in band)
+    reliable = band_votes >= max(1, min(3, filled - 1), 0.4 * filled) \
+        and not (filled <= 3 and band_votes < filled)
+    if reliable:
         lo, hi = min(band), max(band)
+    elif gutter is not None:
+        lo, hi = gutter - 8, gutter + 8
+        if not any(lo <= m.start(1) <= hi for line in lines for m in GUTTER.finditer(line)):
+            # The document is two-column but no run sits near its gutter: split at the widest
+            # gap in each line. A single-column document returned above.
+            left, right = [], []
+            for line in lines:
+                runs = list(GUTTER.finditer(line))
+                cut = max(runs, key=lambda m: m.end(1) - m.start(1)) if runs else None
+                if cut and line[:cut.start(1)].strip():
+                    left.append(line[:cut.start(1)].strip())
+                    right.append(line[cut.end(1):].strip())
+                else:
+                    left.append(line.strip())
+            return "\n".join(l for l in left + right if l)
+    else:
+        return text
     left, right = [], []
     for line in lines:
         cut = next((m for m in GUTTER.finditer(line) if lo <= m.start(1) <= hi), None)
         if cut and line[:cut.start(1)].strip():
-            left.append(line[:cut.start(1)].rstrip())
+            left.append(line[:cut.start(1)].strip())
             right.append(line[cut.end(1):].strip())
         else:
-            left.append(line.rstrip())
-    return "\n".join([l for l in left + right if l.strip()])
+            left.append(line.strip())
+    return "\n".join(l for l in left + right if l)
 
 
 class Evidence:
@@ -2511,6 +2567,11 @@ def sentence_at(text, start, end):
     return (lo, hi) if hi - lo <= MAX_SENTENCE else None
 
 
+def _reading_view(text, body, gutter):
+    """(view, gutter) for a canonical span, or (None, gutter) when no column break is needed."""
+    return ("columns" if split_columns(body, gutter) != body else None), gutter
+
+
 def passage(db, paper_id, start, end, surface=None, source="mention"):
     """Canonical passage for a mention: its whole sentence, so the words around it are read.
 
@@ -2518,16 +2579,21 @@ def passage(db, paper_id, start, end, surface=None, source="mention"):
     can support a statement. Falls back to the bare word window only where the sentence is a
     merged-columns or table run with no readable structure.
     """
-    row = db.execute("SELECT canonical_path FROM papers WHERE paper_id=?", (paper_id,)).fetchone()
-    if not row:
+    _body_end, _appendix, text = reason_regions(db, paper_id)
+    if not text:
         return None
-    text = paper_text(row[0])
+    gutter = document_gutter(text)
     span = sentence_at(text, start, end)
     if span:
         lo, hi = span
-        return Evidence(paper_id, lo, hi, text[lo:hi], source, surface, origin="graph")
+        view, gutter = _reading_view(text, text[lo:hi], gutter)
+        return Evidence(paper_id, lo, hi, text[lo:hi], source, surface, origin="graph",
+                        view=view, gutter=gutter)
     lo, hi = max(0, start - SPAN_AROUND), min(len(text), end + SPAN_AROUND)
-    return Evidence(paper_id, lo, hi, text[lo:hi], source, surface, origin="graph")
+    body = text[lo:hi]
+    view, gutter = _reading_view(text, body, gutter)
+    return Evidence(paper_id, lo, hi, body, source, surface, origin="graph",
+                    view=view, gutter=gutter)
 
 
 # A sentence that states a mathematical fact, rather than one that rates the method. Equations
@@ -2674,8 +2740,11 @@ def graph_evidence(db, question, depth, seeds=None):
         " ORDER BY r.paper_id, r.evidence_start LIMIT 200", (*seed_ids, *seed_ids)).fetchall()
     out = []
     for subj, obj, pred, paper, start, end, text, sid, oid in rows:
+        full = reason_regions(db, paper)[2]
+        gutter = document_gutter(full)
+        view, gutter = _reading_view(full, text, gutter)
         out.append(Evidence(paper, start, end, text, "relation", f"{subj} -[{pred}]-> {obj}",
-                            origin="graph"))
+                            origin="graph", view=view, gutter=gutter))
     if depth > 1:
         touched = {r[7] for r in rows} | {r[8] for r in rows} | set(seed_ids)
         linked = ",".join("?" * len(touched))
@@ -2833,12 +2902,14 @@ def semantic_model(db, model=None):
 
 
 def semantic_targets(db, paper_ids=None, model=None):
-    """[(source_type, source_id, paper_id, start, end, text)] still worth embedding.
+    """[(source_type, source_id, paper_id, start, end, text, embed_text)] still worth embedding.
 
-    A target is current when a row of *this* model holds exactly this text (any revision of it,
-    by hash); anything else — new paper, new claim, re-extracted text — is a target, and a row
-    of another model is never counted as coverage. Claim spans that coincide with a body
-    sentence are skipped: that sentence is the vector, and the claim is attached at retrieval.
+    A target is current when a row of *this* model holds exactly this canonical text (any
+    revision of it, by hash); anything else — new paper, new claim, re-extracted text — is a
+    target, and a row of another model is never counted as coverage. Claim spans that coincide
+    with a body sentence are skipped: that sentence is the vector, and the claim is attached at
+    retrieval. `embed_text` is the two-column reading view; the stored content hash is always
+    of the canonical span, so a stale vector still fails its validation check.
     """
     sql = "SELECT paper_id, canonical_path FROM papers"
     args = ()
@@ -2853,6 +2924,7 @@ def semantic_targets(db, paper_ids=None, model=None):
     for paper_id, path in db.execute(sql + " ORDER BY paper_id", args):
         text = paper_text(path)
         end_of_body = body_span(text)[1]
+        gutter = document_gutter(text)
         # A running header or footer ("Model Alignment as Prospect Theoretic Optimization")
         # repeats across pages and is the nearest thing to every question about that paper, so
         # it must not become a vector; an abstract sentence repeated in the introduction is the
@@ -2863,19 +2935,22 @@ def semantic_targets(db, paper_ids=None, model=None):
             if end > end_of_body or end - start > MAX_SENTENCE or len(sentence.split()) < 8:
                 continue
             # A page break inside a sentence, or a `-layout` line carrying two columns, is a
-            # whitespace run between unrelated fragments. Neither is a statement of the paper.
-            if sum(m.end() - m.start() for m in re.finditer(r"\s{3,}", sentence)) \
-                    > 0.10 * len(sentence):
+            # whitespace run between unrelated fragments. Judge the reading view, not the raw
+            # `pdftotext -layout` columns: a two-column sentence has a huge raw gutter but is
+            # one readable statement once de-interleaved.
+            view = split_columns(sentence, gutter)
+            if sum(m.end() - m.start() for m in re.finditer(r"\s{3,}", view)) \
+                    > 0.10 * len(view):
                 continue
-            flat = " ".join(sentence.split()).casefold()
+            flat = " ".join(view.split()).casefold()
             if flat in seen_text:
                 continue
             seen_text.add(flat)
             seen_starts.add(start)
             source_id = f"{paper_id}:{start}:{end}"
-            digest = hashlib.sha256(sentence.encode("utf-8")).hexdigest()
+            digest = hashlib.sha256(view.encode("utf-8")).hexdigest()
             if existing.get(source_id) != digest:
-                out.append(("sentence", source_id, paper_id, start, end, sentence))
+                out.append(("sentence", source_id, paper_id, start, end, sentence, view))
         kept[paper_id] = (seen_starts, seen_text)
     # A claim whose span is not already a body sentence gets its own vector; a claim on a
     # sentence is served by that sentence's vector with the claim attached at retrieval. One
@@ -2891,13 +2966,16 @@ def semantic_targets(db, paper_ids=None, model=None):
         if start in seen_starts or end > body_limit(db, paper_id) \
                 or TABLE_ROW.search(claim_text):
             continue          # a benchmark row or a bibliography entry is not a statement
-        flat = " ".join(claim_text.split()).casefold()
+        row = db.execute("SELECT canonical_path FROM papers WHERE paper_id=?",
+                         (paper_id,)).fetchone()
+        view = split_columns(claim_text, document_gutter(paper_text(row[0])) if row else None)
+        flat = " ".join(view.split()).casefold()
         if flat in seen_text:
             continue
         seen_text.add(flat)
-        digest = hashlib.sha256(claim_text.encode("utf-8")).hexdigest()
+        digest = hashlib.sha256(view.encode("utf-8")).hexdigest()
         if existing.get(claim_id) != digest:
-            out.append(("claim", claim_id, paper_id, start, end, claim_text))
+            out.append(("claim", claim_id, paper_id, start, end, claim_text, view))
     return out
 
 
@@ -2922,13 +3000,14 @@ def index_semantic(db, paper_ids=None, model=None, limit=None, log=print):
     while targets and embedded != limit:
         batch = targets[:EMBED_BATCH if limit is None else min(EMBED_BATCH, limit - embedded)]
         try:
-            identity, dim, vectors = embedder([t[5] for t in batch])
+            identity, dim, vectors = embedder([t[6] for t in batch])
         except EmbeddingError as exc:
             return {"model": model, "embedded": embedded, "remaining": len(targets),
                     "error": str(exc)}
         now = datetime.now(timezone.utc).isoformat(timespec="seconds")
         with db:      # one commit per batch: an interrupt resumes at the next batch
-            for (kind, source_id, paper_id, start, end, text), vector in zip(batch, vectors):
+            for (kind, source_id, paper_id, start, end, _text, view), vector in zip(batch,
+                                                                                       vectors):
                 db.execute(
                     "INSERT INTO embeddings (source_type, source_id, paper_id, start, end, model,"
                     " dim, content_sha256, vector, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)"
@@ -2937,7 +3016,7 @@ def index_semantic(db, paper_ids=None, model=None, limit=None, log=print):
                     " dim=excluded.dim, content_sha256=excluded.content_sha256,"
                     " vector=excluded.vector, created_at=excluded.created_at",
                     (kind, source_id, paper_id, start, end, identity, dim,
-                     hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                     hashlib.sha256(view.encode("utf-8")).hexdigest(),
                      array("f", vector).tobytes(), now))
         embedded += len(batch)
         targets = targets[len(batch):]
@@ -3041,12 +3120,16 @@ def semantic_evidence(db, question, limit=EMBED_TOP, floor=None):
             texts[paper_id] = paper_text(row[0]) if row else ""
         text = texts[paper_id]
         body = text[start:end]
-        if hashlib.sha256(body.encode("utf-8")).hexdigest() != digest:
-            continue          # indexed text and canonical text disagree: stale, not citable
         # A two-column paper is stored with both columns on one line; the same characters are
         # quoted in reading order so the sentence is legible to the model. Offsets unchanged.
         gutter = document_gutter(text)
-        view = "columns" if split_columns(body, gutter) != body else None
+        quoted_body = split_columns(body, gutter)
+        # New rows hash the reading view; rows indexed before that change hash the raw span.
+        # Accept either so an existing production index stays usable until it is re-indexed.
+        if digest not in (hashlib.sha256(quoted_body.encode("utf-8")).hexdigest(),
+                          hashlib.sha256(body.encode("utf-8")).hexdigest()):
+            continue          # indexed text and canonical text disagree: stale, not citable
+        view = "columns" if quoted_body != body else None
         claim = claims.get((paper_id, start, end))
         quoted.add((paper_id, start))
         out.append(Evidence(paper_id, start, end, body, "claim" if claim else "sentence",
@@ -3297,9 +3380,20 @@ def claim_evidence(db, question, seeds, limit=12):
     `claim_rows` already refuses a claim quoted from the reference list, so what arrives here is
     a statement from the paper's body.
     """
-    return [Evidence(claim["paper_id"], claim["evidence_start"], claim["evidence_end"],
-                     claim["evidence_text"], "claim", claim=claim)
-            for claim in claim_rows(db, question, seeds, limit)]
+    out, gutters = [], {}
+    for claim in claim_rows(db, question, seeds, limit):
+        paper = claim["paper_id"]
+        if paper not in gutters:
+            row = db.execute("SELECT canonical_path FROM papers WHERE paper_id=?",
+                             (paper,)).fetchone()
+            text = paper_text(row[0]) if row else ""
+            gutters[paper] = (document_gutter(text), text)
+        gutter, text = gutters[paper]
+        view, gutter = _reading_view(text, claim["evidence_text"], gutter)
+        out.append(Evidence(paper, claim["evidence_start"], claim["evidence_end"],
+                            claim["evidence_text"], "claim", claim=claim,
+                            view=view, gutter=gutter))
+    return out
 
 
 def retrieve(db, question, budget=CONTEXT_DEFAULT, depth=2, fts_limit=40, semantic=True):
@@ -3888,8 +3982,11 @@ def appendix_evidence(db, question, limit=3):
         start, end = span or (start, end)
         if end > len(text):
             continue
+        full = reason_regions(db, paper)[2]
+        gutter = document_gutter(full)
+        view, gutter = _reading_view(full, text[start:end], gutter)
         out.append(Evidence(paper, start, end, text[start:end], "sentence", origin="text",
-                            region="appendix"))
+                            region="appendix", view=view, gutter=gutter))
         if len(out) == limit:
             break
     return out
@@ -4074,40 +4171,171 @@ COUNT_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "
 SCALES = {"k": 1e3, "thousand": 1e3, "m": 1e6, "million": 1e6, "b": 1e9, "billion": 1e9,
           "t": 1e12, "trillion": 1e12}
 PARAMETER_COUNT = re.compile(
-    r"(?<![\w.])(?P<count>\d+(?:[.,]\d+)?|" + "|".join(COUNT_WORDS) + r")"
-    r"[-\s]?(?P<scale>thousand|million|billion|trillion|[kmbt])\b[-\s]*parameters?\b", re.I)
+    r"(?<![\w.])(?P<count>\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?|" + "|".join(COUNT_WORDS) + r")"
+    r"[\s-]?(?P<scale>thousand|million|billion|trillion|[kmbt])?"
+    r"[\s-]*(?:parameters?|param(?:eter)?[- ]?models?|language\s+models?|llms?|models?)\b",
+    re.I)
 PRECISION_BITS = re.compile(r"(?<![\w.])(\d{1,2})\s*[-\s]?bits?\b", re.I)
+FP_BITS = re.compile(r"\b(FP16|BF16|FP32|FP64)\b", re.I)
+KV_LAYERS = re.compile(r"\b(\d{1,3})\s+(?:transformer\s+|attention\s+)?layers?\b", re.I)
+KV_HEADS = re.compile(r"\b(\d{1,3})\s+(?:attention\s+|query\s+)?heads?\b", re.I)
+KV_KV_HEADS = (
+    re.compile(r"\b(\d{1,3})\s+(?:kv|key[\s-]?value|key/value)\s+heads?\b", re.I),
+    re.compile(r"\bkv[_ ]heads?\s*(?:=|:|of)?\s*(\d{1,3})\b", re.I),
+)
+KV_HEAD_DIM = (
+    re.compile(r"\bhead[_ ]?dim(?:ension)?\s*(?:=|:|of)?\s*(\d{1,4})\b", re.I),
+    re.compile(r"\b(?:head|per-head)\s+dimension\s*(?:=|:|of)?\s*(\d{1,4})\b", re.I),
+    re.compile(r"\b(\d{2,4})[- ]dim(?:ensional)?\s+heads?\b", re.I),
+)
+KV_SEQ_LENGTH = (
+    re.compile(r"\b(?:context|sequence)\s*(?:length|window)\s*(?:=|:|of)?\s*(\d{1,7})(k?)\b",
+               re.I),
+    re.compile(r"\b(\d{1,7})(k?)\s*[- ]?(?:token\s+)?(?:context|sequence)\b", re.I),
+    re.compile(r"\b(\d{1,7})(k?)\s+tokens?\b", re.I),
+)
+KV_BATCH = re.compile(r"\bbatch\s*size\s*(?:=|:|of)?\s*(\d{1,5})\b", re.I)
+
+
+def _bits_by_context(flat):
+    """(weight_bits, kv_bits) stated in the question, separated by clause context.
+
+    A clause that names weights/parameters owns its precision; a clause that names a KV cache
+    owns its precision. When the whole question is about a KV cache and only one precision is
+    stated, it is read as the KV precision; otherwise an unstated width is an explicit scenario,
+    never silently assumed to be the only value.
+    """
+    weight, kv = set(), set()
+    clauses = re.split(r"[.;]|,(?!\d)", flat)
+    whole_kv = re.search(r"\bkv\b|\bcache\b", flat, re.I) is not None
+    for clause in clauses:
+        bits = {int(m.group(1)) for m in PRECISION_BITS.finditer(clause)
+                if 0 < int(m.group(1)) <= 64}
+        bits |= {int(m.group(1)[2:]) for m in FP_BITS.finditer(clause)
+                 if 0 < int(m.group(1)[2:]) <= 64}
+        if not bits:
+            continue
+        low = clause.casefold()
+        if re.search(r"\bweights?\b|\bparameters?\b", low) and not re.search(r"\bkv\b", low):
+            weight |= bits
+        elif re.search(r"\bkv\b|\bcache\b", low):
+            kv |= bits
+        elif whole_kv and not re.search(r"\bweights?\b|\bparameters?\b", flat.casefold()):
+            kv |= bits
+        else:
+            weight |= bits
+    return sorted(weight), sorted(kv)
+
+
+def _first_int(patterns, flat):
+    for pattern in patterns:
+        m = pattern.search(flat)
+        if m:
+            return int(m.group(1)), m
+    return None, None
+
+
+def kv_cache_calculations(flat):
+    """Generic theoretical KV-cache accounting for a uniform-layer conventional transformer.
+
+    MHA, GQA and MQA differ only in `num_kv_heads`, so the formula is one expression. Missing
+    architecture values are never invented: without layers, KV heads, head dimension and
+    sequence length there is no row.
+    """
+    layers, _ = _first_int((KV_LAYERS,), flat)
+    kv_heads, _ = _first_int(KV_KV_HEADS, flat)
+    head_dim, _ = _first_int(KV_HEAD_DIM, flat)
+    length_pair, length_match = _first_int(KV_SEQ_LENGTH, flat)
+    if not (layers and kv_heads and head_dim and length_pair):
+        return []
+    sequence_length = length_pair * (1024 if length_match and length_match.group(2) else 1)
+    heads, _ = _first_int((KV_HEADS,), flat)
+    batch_match = KV_BATCH.search(flat)
+    batch_size = int(batch_match.group(1)) if batch_match else 1
+    if min(layers, kv_heads, head_dim, sequence_length, batch_size) <= 0:
+        return []
+    if kv_heads == 1:
+        variant = "MQA"
+    elif heads is None:
+        variant = f"uniform KV heads ({kv_heads})"
+    elif kv_heads == heads:
+        variant = "MHA"
+    elif 1 < kv_heads < heads:
+        variant = "GQA"
+    else:
+        variant = f"non-standard ({kv_heads} KV heads, {heads} total heads)"
+    _, kv_bits = _bits_by_context(flat)
+    widths = kv_bits or [16, 8, 4, 2]
+    rows = []
+    for width in widths:
+        bytes_per_element = width / 8
+        inputs = {"batch_size": batch_size, "sequence_length": sequence_length,
+                  "num_layers": layers, "num_kv_heads": kv_heads, "head_dim": head_dim,
+                  "bytes_per_element": bytes_per_element}
+        result = safe_eval("2 * batch_size * sequence_length * num_layers * num_kv_heads"
+                           " * head_dim * bytes_per_element", inputs)
+        per_token = 2 * layers * kv_heads * head_dim * bytes_per_element
+        assumption = ("theoretical KV-cache storage, not measured runtime memory: excludes "
+                      "quantization metadata/scales/padding, activations, attention workspace, "
+                      "allocator overhead and runtime buffers")
+        if not kv_bits:
+            assumption = "KV element width not stated; explicit precision scenarios. " + assumption
+        if not batch_match:
+            assumption = "batch size 1 assumed. " + assumption
+        rows.append({
+            "kind": "COMPUTED", "source": "question",
+            "label": f"theoretical KV-cache storage ({variant}), batch {batch_size}, "
+                     f"{sequence_length} tokens at {width}-bit",
+            "inputs": inputs,
+            "expression": "2 * batch_size * sequence_length * num_layers * num_kv_heads"
+                          " * head_dim * bytes_per_element",
+            "result": result, "unit": "bytes",
+            "detail": f"{result:.6g} bytes = {result / 2 ** 30:.3f} GiB; "
+                      f"{per_token:.6g} bytes per sequence token (batch 1)",
+            "assumption": assumption,
+        })
+    return rows
 
 
 def auto_calculations(question):
-    """Weight storage from a parameter count and precisions stated in the question.
+    """Deterministic theoretical weight and KV-cache storage from values stated in the question.
 
-    Generic arithmetic, not a question-specific rule: any question stating "N-billion-parameter"
-    and one or more bit widths gets the same computation. Theoretical only, and labelled so.
+    Generic arithmetic, not a question-specific rule. Weight storage uses
+    `parameters * bits / 8`; KV cache uses one uniform-layer transformer formula whose MHA, GQA
+    or MQA variant is distinguished by the stated KV head count. Every row is labelled
+    COMPUTED, states its assumptions, and never claims to be measured runtime memory.
     """
     flat = re.sub(r"\s+", " ", question)
-    m = PARAMETER_COUNT.search(flat)
-    if not m:
-        return []
-    raw = m.group("count").casefold()
-    count = float(COUNT_WORDS[raw]) if raw in COUNT_WORDS else float(raw.replace(",", ""))
-    parameters = count * SCALES[m.group("scale").casefold()]
-    bits = sorted({int(b) for b in PRECISION_BITS.findall(flat) if 0 < int(b) <= 64})
-    if not parameters or not bits:
-        return []
     rows = []
-    for width in bits:
-        size = parameters * width / 8
-        rows.append({
-            "kind": "COMPUTED", "source": "question",
-            "label": f"theoretical weight storage, {parameters:.3g} parameters at {width}-bit",
-            "inputs": {"parameters": parameters, "bits": width},
-            "expression": "parameters * bits / 8",
-            "result": size, "unit": "bytes",
-            "detail": f"{size:.6g} bytes = {size / 2 ** 30:.3f} GiB",
-            "assumption": "weights only; excludes activations, KV cache, optimizer state "
-                          "and runtime overhead",
-        })
+    m = PARAMETER_COUNT.search(flat)
+    if m:
+        raw = m.group("count").casefold()
+        count = float(COUNT_WORDS[raw]) if raw in COUNT_WORDS else float(
+            raw.replace(",", "").replace(" ", ""))
+        parameters = count * (SCALES[m.group("scale").casefold()]
+                              if m.group("scale") else 1.0)
+        if parameters >= 1e6:
+            weight_bits, _ = _bits_by_context(flat)
+            assumed = not weight_bits
+            for width in (weight_bits or [4, 16]):
+                size = parameters * width / 8
+                assumption = ("theoretical weight storage only; excludes quantization metadata/"
+                              "scales/padding, activations, KV cache, optimizer state and runtime "
+                              "buffers")
+                if assumed:
+                    assumption = ("weight precision not stated; explicit 4-bit and 16-bit "
+                                  "scenarios. " + assumption)
+                rows.append({
+                    "kind": "COMPUTED", "source": "question",
+                    "label": f"theoretical weight storage, {parameters:.3g} parameters at "
+                             f"{width}-bit",
+                    "inputs": {"parameters": parameters, "bits": width},
+                    "expression": "parameters * bits / 8",
+                    "result": size, "unit": "bytes",
+                    "detail": f"{size:.6g} bytes = {size / 2 ** 30:.3f} GiB",
+                    "assumption": assumption,
+                })
+    rows += kv_cache_calculations(flat)
     return rows
 
 
@@ -4484,6 +4712,619 @@ def reason(db, question, budget=REASON_TOTAL, depth=2, max_subquestions=REASON_S
             "subquestions": [t["question"] for t in trace]}
 
 
+# ---------------------------------------------------------------- gap-driven solving (KG-11)
+#
+# A bounded loop over the existing reason(), retrieve(), discovery and acquisition functions:
+# identify at most five actionable gaps from a reasoning result, search the graph first for
+# each gap, re-synthesise with what was recovered, discover targeted literature for what stays
+# unresolved, optionally acquire a bounded number of candidates, and re-run reasoning once.
+# No new store, no agent framework, no unbounded loop. The model never declares a gap resolved:
+# only matching evidence from the graph closes it, and a missing runtime or engine/hardware
+# requirement is reported rather than papered over with an unrelated citation.
+
+SOLVE_ITERATIONS = 2
+SOLVE_GAPS = 5
+SOLVE_ACQUIRE = 3
+SOLVE_MODEL_CALLS = 20
+SOLVE_DEADLINE = 600
+EXTERNAL_CUE = re.compile(
+    r"\b(?:benchmark|runtime|throughput|latency|deploy\w*|inference[- ]engine|software|"
+    r"implementation|hardware|driver|compatib\w*|support matrix|gpu|vram|cpu|ram|"
+    r"tokens/s|tok/s|llama\.cpp|gguf|ollama|vllm|cuda|triton|windows|linux|nvidia|rtx)\b"
+    r"|\b\d+\s*gb\b", re.I)
+
+
+def _gap_category(text, evidence_hits=(), runtime_need=False, source="synthesis"):
+    """Classify one gap from evidence, not from whether the model said "missing"."""
+    if runtime_need:
+        return "required_external_information"
+    if evidence_hits:
+        return "existing_evidence_not_retrieved"
+    if EXTERNAL_CUE.search(text) or source in ("plan", "coverage", "term"):
+        return "insufficient_evidence_in_graph"
+    if source in ("synthesis", "conflict"):
+        return "unresolved_model_reasoning"
+    return "unknown"
+
+
+GENERIC_QUERY_TERMS = frozenset(
+    "develop evidence grounded strategy longest practical running using used run runs "
+    "strategy strategies approach approaches design provide provide practical".split())
+
+
+def _gap_query(text, question):
+    """Targeted FTS/arXiv retrieval query: distinctive gap terms, then question topic nouns."""
+    words = [w for w in query_terms(text)
+             if len(w) > 2 and w not in GENERIC_QUERY_TERMS]
+    words = [w for w in words if w not in GENERIC_GAP_TERMS] or words
+    topic = [w for w in query_terms(question)
+             if len(w) > 3 and w not in GENERIC_GAP_TERMS and w not in words
+             and w not in GENERIC_QUERY_TERMS]
+    topic = [w for w in topic if not re.fullmatch(r"\d+[a-z]*", w)]
+    combined = list(dict.fromkeys(words + topic[:3]))
+    return " ".join(combined[:10])[:180]
+
+
+def _literature_query(text, question):
+    """arXiv query for a gap: a short AND of topic terms, without hardware model names.
+
+    arXiv's query language ANDs terms, so "RTX 3050" or "develop strategy" makes almost every
+    query empty, and five or more terms rarely match a title/abstract. Two or three subject
+    terms (KV cache, context window, memory, offloading, inference) plus the gap's own topic
+    word produce useful candidates; the local ranking then orders them against the gap.
+    """
+    subject = [w for w in query_terms(question)
+               if len(w) > 3 and w not in GENERIC_GAP_TERMS and w not in GENERIC_QUERY_TERMS
+               and not re.fullmatch(r"\d+[a-z]*", w)]
+    preferred = [w for w in subject
+                 if w in {"kv", "cache", "quantization", "quantisation", "memory", "context",
+                          "offload", "offloading", "swapping", "inference", "attention",
+                          "benchmark", "benchmarks", "offline", "offloaded", "ram"}]
+    gap_specific = [w for w in query_terms(text)
+                    if w not in GENERIC_QUERY_TERMS and w not in GENERIC_GAP_TERMS
+                    and not re.fullmatch(r"\d+[a-z]*", w)
+                    and w not in {"known", "available", "different", "specific", "must",
+                                  "such", "real", "world"}]
+    for drop in (["nvidia", "vram", "gpu", "cuda", "windows", "linux", "rtx"], []):
+        terms = list(dict.fromkeys(gap_specific[:2] + preferred[:2] + subject))
+        query = " ".join(w for w in terms if w not in drop)[:100]
+        if len(query.split()) >= 2:
+            return query
+    return " ".join(gap_specific[:2])[:100]
+
+
+def _recover_evidence(db, gap, per_gap=3, semantic=True):
+    """Existing-graph search for one gap: hybrid retrieval plus lexical hits, canonical offsets."""
+    query = gap["retrieval_query"]
+    found, _seeds = retrieve(db, query, max(1200, per_gap * 650), depth=2,
+                             fts_limit=per_gap * 8, semantic=semantic)
+    if len(found) < per_gap:
+        found += fts_evidence(db, query, per_gap * 4)
+    kept, seen = [], set()
+    for ev in found:
+        if ev.key in seen:
+            continue
+        seen.add(ev.key)
+        kept.append(ev)
+        if len(kept) == per_gap:
+            break
+    return kept
+
+
+def _gap_addressed_by_offsets(db, gap, hits):
+    """Re-check the resolved evidence against canonical text before calling a gap addressed."""
+    for ev in hits:
+        _body_end, _appendix, text = reason_regions(db, ev.paper_id)
+        if not text or text[ev.start:ev.end] != ev.text:
+            continue
+        if region_of(db, ev.paper_id, ev.start, ev.end) == "references":
+            continue
+        if _gap_addressed(gap, [ev]):
+            return True
+    return False
+
+
+GENERIC_GAP_TERMS = frozenset(
+    "language model models performance data empirical real world examples studies benchmark "
+    "benchmarks metrics results information evidence methods method using based with".split())
+
+
+def _gap_addressed(gap, hits):
+    """A gap is addressed only by relevant evidence from the graph, never by model assertion.
+
+    The overlap must be on distinctive terms. A passage that merely repeats generic words such
+    as "language models" or "performance" does not close a gap.
+    """
+    terms = query_terms(gap["retrieval_query"]) or query_terms(gap["text"])
+    distinctive = [t for t in terms if t not in GENERIC_GAP_TERMS] or terms
+    if not distinctive or not hits:
+        return False
+    best, best_distinctive = 0, 0
+    for ev in hits:
+        hay = ev.body.casefold()
+        best = max(best, sum(1 for t in terms if t in hay))
+        best_distinctive = max(best_distinctive,
+                               sum(1 for t in distinctive if t in hay))
+    required = 1 if len(distinctive) <= 2 else min(3, max(2, len(distinctive) // 3))
+    return best >= max(2, min(3, len(terms))) and best_distinctive >= required
+
+
+def identify_gaps(db, question, result, limit=SOLVE_GAPS, search=True, semantic=True):
+    """At most `limit` actionable gaps from one reason() result.
+
+    Sources are the plan's missing list, the synthesis missing list, deterministic coverage
+    terms and the unresolved conflicts, deduplicated by text. For each gap the existing graph
+    is searched first; only a gap that search does not close stays unresolved. A gap that
+    names an engine/hardware/runtime requirement is labelled external even when a paper exists.
+    """
+    plan = result.get("plan") or {}
+    synthesis = result.get("synthesis") or {}
+    candidates = []
+    # The synthesis's own missing list is the most specific; deterministic term/coverage gaps
+    # and the plan's missing list follow, then limitations and conflicts.
+    for value in synthesis.get("missing") or []:
+        candidates.append((clean_text(value, 300), "synthesis"))
+    for value in (result.get("answer") or "").splitlines():
+        if value.startswith("Not in the retrieved evidence or the graph:"):
+            candidates.append((value.strip(), "term"))
+        elif value.startswith("No corpus support for:"):
+            candidates.append((value.strip(), "coverage"))
+    for value in plan.get("missing") or []:
+        candidates.append((clean_text(value, 300), "plan"))
+    for value in plan.get("requirements") or []:
+        candidates.append((clean_text(value, 300), "plan"))
+    for value in result.get("limitations") or []:
+        if "Synthesis incomplete" in value or "No retrieved passage" in value:
+            candidates.append((clean_text(value, 300), "limitation"))
+    for value in synthesis.get("conflicts") or []:
+        candidates.append((clean_text(value, 300), "conflict"))
+    gaps, seen = [], set()
+    for text, source in candidates:
+        flat = clean_text(text, 300)
+        if len(flat.split()) < 2 or flat.casefold() in seen:
+            continue
+        seen.add(flat.casefold())
+        query = _gap_query(flat, question)
+        runtime_need = bool(EXTERNAL_CUE.search(flat))
+        hits = _recover_evidence(db, {"retrieval_query": query, "text": flat},
+                                 semantic=semantic) if search else []
+        addressed = (not runtime_need) and _gap_addressed(
+            {"retrieval_query": query, "text": flat}, hits)
+        evidence = [{"citation": ev.cite(), "paper_id": ev.paper_id, "start": ev.start,
+                     "end": ev.end} for ev in hits[:3]]
+        category = _gap_category(flat, hits if addressed else (), runtime_need, source)
+        if runtime_need:
+            # A paper can inform this gap, but it cannot establish engine/GPU behaviour: the
+            # gap stays unresolved for a bounded answer until runtime documentation or a
+            # measurement exists.
+            status = "cannot_be_evaluated"
+        else:
+            status = "addressed" if addressed else "unresolved"
+        gap = {
+            "id": len(gaps) + 1, "text": flat, "source": source, "category": category,
+            "missing_information": flat,
+            "related_subquestion": _gap_subquestion(flat, plan),
+            "why_it_matters": _gap_why(flat, question),
+            "retrieval_query": query, "literature_query": _literature_query(flat, question),
+            "evidence_required": _gap_evidence_required(flat, runtime_need),
+            "resolution_status": status,
+            "evidence": evidence if addressed else [],
+            "candidate_evidence": evidence if not addressed else [],
+            "requires_external_info": runtime_need,
+            "_evidence_objects": list(hits) if addressed else [],
+            "_candidate_objects": list(hits) if not addressed else [],
+        }
+        gaps.append(gap)
+        if len(gaps) == limit:
+            break
+    return gaps
+
+
+def _gap_subquestion(text, plan):
+    subs = plan.get("subquestions") or []
+    terms = set(query_terms(text))
+    if not terms:
+        return subs[0] if subs else ""
+    best = max(subs, key=lambda s: len(terms & set(query_terms(s))), default="")
+    return best if terms & set(query_terms(best)) else (subs[0] if subs else "")
+
+
+def _gap_why(text, question):
+    if EXTERNAL_CUE.search(text):
+        return ("the original question constrains runtime/hardware; literature alone cannot "
+                "establish implementation support or measured behaviour on that hardware")
+    return "the answer cannot be complete without this missing evidence"
+
+
+def _gap_evidence_required(text, runtime_need):
+    if runtime_need:
+        return ("runtime documentation or a measured benchmark on the specified hardware; "
+                "arXiv papers alone do not establish engine or GPU support")
+    return "a retrieved passage that directly states this information, with canonical offsets"
+
+
+def synthesize_with_evidence(db, question, evidence, plan, semantic=True,
+                             url=LLM_URL, model=LLM_MODEL):
+    """One bounded synthesis over the recovered evidence; returns a reason-like result."""
+    evidence, claims, quality_issues = quality_check(db, evidence)
+    calculations = auto_calculations(question)
+    data, synthesis_errors = None, []
+    if evidence:
+        prompt = synthesis_prompt(plan, question, evidence, claims, calculations, [])
+        try:
+            with ollama_lock(db, blocking=True):
+                raw = llm_chat([{"role": "system", "content": SYNTH_SYSTEM},
+                                {"role": "user", "content": prompt}],
+                               url=url, model=model)
+            data = json_object(raw)
+            if data is None:
+                salvaged = salvage_json(raw)
+                data = salvaged or {"answer": clean_text(raw, 4000)}
+                synthesis_errors.append("SYNTHESIS_NOT_JSON_SALVAGED"
+                                        if salvaged else "SYNTHESIS_NOT_JSON")
+        except ExtractionError as exc:
+            synthesis_errors.append(f"SYNTHESIS_LLM_UNAVAILABLE:{exc}")
+    verification = verify_reasoning(db, data or {}, evidence, claims, calculations, plan,
+                                    clean_text((data or {}).get("answer"), 4000),
+                                    question_terms=query_terms(question))
+    coverage = coverage_note(db, evidence)
+    extra = []
+    if not evidence:
+        extra = ["no passage matched the question"]
+    answer_text = compose_reason(data or {}, verification, calculations, plan, extra, coverage)
+    supported = any(f["kind"] in ("DIRECT", "DERIVED") for f in verification["findings"])
+    status = "INSUFFICIENT" if not (evidence or calculations) else (
+        "OK" if supported else "PARTIAL")
+    return {"question": question, "mode": "reason", "route": "solve-refine",
+            "status": status, "answer": answer_text if (evidence or calculations) else None,
+            "detail": None, "evidence": evidence, "seeds": [], "plan": plan,
+            "trace": [], "calculations": calculations, "calculation_issues": [],
+            "coverage": coverage, "verification": verification,
+            "quality_issues": quality_issues, "synthesis": data,
+            "model_calls": 1 if evidence else 0,
+            "plan_errors": [], "synthesis_errors": synthesis_errors,
+            "latency_s": 0.0, "limitations": [],
+            "subquestions": []}
+
+
+def discover_for_gaps(db, gaps, per_gap=3, max_results=ARXIV_MAX_RESULTS, persist=True):
+    """Targeted arXiv discovery for unresolved gaps, reusing the existing search and ranking.
+
+    Each gap gets its own bounded query. Results are ranked against the gap's required
+    evidence, protected ids are excluded from ranking by `rank_publications`, duplicates are
+    classified by `classify_publication`, and nothing is selected or acquired here. With
+    `persist=False` (preview) the search is read-only: candidates are reported, not recorded.
+    """
+    queries = []
+    for gap in gaps:
+        if gap["resolution_status"] == "addressed":
+            continue
+        query = gap.get("literature_query") or gap["retrieval_query"]
+        if not query:
+            continue
+        try:
+            if persist:
+                entries, stored = search_publications(
+                    db, query, max_results=min(12, max_results))
+            else:
+                entries = rank_publications(
+                    query, discover(query, (), (), min(12, max_results)))
+                stored = []
+        except ExtractionError as exc:
+            queries.append({"gap_id": gap["id"], "query": query, "stored": 0,
+                            "error": str(exc), "candidates": []})
+            continue
+        candidates = []
+        for entry in entries:
+            if entry.get("protected") or is_protected(entry["arxiv_id"]):
+                continue
+            status, detail = classify_publication(db, entry["arxiv_id"], entry["version"])
+            if status != "new":
+                continue
+            candidates.append({
+                "arxiv_id": entry["arxiv_id"], "version": entry["version"],
+                "title": entry["title"], "abstract": entry["abstract"][:400],
+                "score": entry.get("score"), "license": entry.get("license", ""),
+                "gap_id": gap["id"], "gap_query": query,
+                "evidence_kind": "research evidence (arXiv paper), not implementation support",
+                "needs_runtime_or_hardware_measurement": gap["requires_external_info"],
+            })
+        candidates.sort(key=lambda c: -(c["score"] or 0.0))
+        queries.append({"gap_id": gap["id"], "query": query,
+                        "stored": len(stored), "candidates": candidates[:per_gap]})
+    return queries
+
+
+def acquire_gap_candidates(db, queries, limit=SOLVE_ACQUIRE, now=None):
+    """Acquire only explicitly selected candidates, bounded, reusing the existing gate.
+
+    Selection is by arxiv id from the query results (operator --acquire or explicit ids).
+    Licence, duplicate, protected-publication and integration checks are unchanged; nothing is
+    overridden automatically.
+    """
+    results, chosen, limit = [], [], max(0, limit)
+    for q in queries:
+        for c in q["candidates"]:
+            if not c.get("selected") or len(results) + len(chosen) >= limit:
+                continue
+            if is_protected(c["arxiv_id"]):
+                results.append({"arxiv_id": c["arxiv_id"], "state": "failed",
+                                "detail": f"PROTECTED_PUBLICATION:{c['arxiv_id']}"})
+                continue
+            chosen.append(c)
+    ids = [c["arxiv_id"] for c in chosen]
+    if not ids:
+        return results
+    remaining = limit - len(results)
+    if remaining <= 0:
+        return results
+    batch = integrate_batch(db, ids[:remaining], limit=remaining, now=now,
+                             allow_restricted=False, log=lambda m: None)
+    results += batch.get("results", [])
+    return results
+
+
+def solve(db, question, max_iterations=SOLVE_ITERATIONS, max_gaps=SOLVE_GAPS,
+          max_acquire=SOLVE_ACQUIRE, max_model_calls=SOLVE_MODEL_CALLS,
+          deadline=SOLVE_DEADLINE, url=LLM_URL, model=LLM_MODEL, semantic=True,
+          acquire_ids=()):
+    """Bounded gap-driven loop: reason -> gaps -> search graph -> refine -> literature.
+
+    Stops on any budget, when the same gaps recur without new evidence, or when no candidate
+    is found. Preview is the default: discovery records candidates but acquires nothing until
+    `acquire_ids` (operator approval) is given. Returns a JSON-serialisable record; never
+    modifies the production graph by itself.
+    """
+    started = time.monotonic()
+    preview = not bool(acquire_ids)
+    already_acquired = set()
+    calls = 0
+    iterations, stop_reason = [], "budget"
+    before = reason(db, question, url=url, model=model, semantic=semantic)
+    calls += before.get("model_calls", 0)
+    initial = _solve_snapshot(before)
+    history_keys = set()
+    revised = before
+    gaps_now = identify_gaps(db, question, before, max_gaps, search=True, semantic=semantic)
+    all_gaps = list(gaps_now)
+    gaps_initial = _gaps_public(gaps_now)
+    recovered, queries, acquisitions = [], [], []
+    searched_gap_set = None
+    # Evidence the initial gap search recovered from the existing graph refines the answer
+    # before any literature discovery: the gap search already ran targeted retrieval.
+    initial_hits = [ev for g in gaps_now for ev in g.get("_evidence_objects", [])]
+    recovered = _unique_evidence(initial_hits)
+    if recovered and calls < max_model_calls:
+        evidence = _compose_evidence(before.get("evidence", []), recovered, max_gaps)
+        revised = synthesize_with_evidence(db, question, evidence, before.get("plan") or {},
+                                            url=url, model=model, semantic=semantic)
+        calls += revised.get("model_calls", 0)
+    # The first loop pass re-runs the graph search only for gaps the initial search left
+    # unresolved; already-addressed gaps stay addressed and their evidence stays recovered.
+    for iteration in range(1, max(1, int(max_iterations)) + 1):
+        if time.monotonic() - started > deadline:
+            stop_reason = "deadline"
+            break
+        pending = [g for g in gaps_now if g["resolution_status"] == "unresolved"
+                   and not g.get("requires_external_info")]
+        if not pending:
+            external = [g for g in all_gaps if g.get("requires_external_info")]
+            stop_reason = "external_information_required" if external else "gaps_addressed"
+            break
+        # Gaps already closed by the graph search that produced the gap list stay closed; only
+        # gaps that search left unresolved go to literature discovery.
+        new_evidence = []
+        for gap in pending:
+            hits = gap.get("_candidate_objects") or _recover_evidence(
+                db, gap, per_gap=3, semantic=semantic)
+            if _gap_addressed_by_offsets(db, gap, hits):
+                gap["resolution_status"] = "addressed"
+                gap["evidence"] = [{"citation": ev.cite(), "paper_id": ev.paper_id,
+                                    "start": ev.start, "end": ev.end} for ev in hits[:3]]
+                gap["candidate_evidence"] = []
+                gap["_evidence_objects"] = list(hits)
+                new_evidence += hits
+            else:
+                gap["candidate_evidence"] = [
+                    {"citation": ev.cite(), "paper_id": ev.paper_id,
+                     "start": ev.start, "end": ev.end} for ev in hits[:3]]
+        fresh = [ev for ev in new_evidence if ev.key not in {r.key for r in recovered}]
+        recovered += fresh
+        if fresh and calls < max_model_calls:
+            evidence = _compose_evidence(before.get("evidence", []), recovered, max_gaps)
+            revised = synthesize_with_evidence(db, question, evidence, before.get("plan") or {},
+                                                url=url, model=model, semantic=semantic)
+            calls += revised.get("model_calls", 0)
+        discover_targets = [g for g in all_gaps if g["resolution_status"] != "addressed"]
+        keys = tuple(sorted((g["text"].casefold(), g["resolution_status"])
+                            for g in discover_targets))
+        if not discover_targets:
+            stop_reason = "gaps_addressed"
+            iterations.append({"iteration": iteration, "gaps": _gaps_public(all_gaps),
+                               "recovered_evidence": [ev.cite() for ev in new_evidence],
+                               "queries": queries, "acquisitions": acquisitions})
+            break
+        if keys in history_keys:
+            stop_reason = "same_gaps_repeated"
+            iterations.append({"iteration": iteration, "gaps": _gaps_public(all_gaps),
+                               "recovered_evidence": [ev.cite() for ev in new_evidence],
+                               "queries": queries, "acquisitions": acquisitions})
+            break
+        history_keys.add(keys)
+        if searched_gap_set != keys and calls < max_model_calls:
+            searched_gap_set = keys
+            # Preview discovery is read-only; an explicit `--acquire-id` acquires through
+            # `integrate_batch`, which fetches and records the requested publication itself.
+            queries = discover_for_gaps(db, discover_targets, per_gap=3, persist=not preview)
+            known_candidates = {c["arxiv_id"] for q in queries for c in q["candidates"]}
+            requested = set(acquire_ids) - already_acquired
+            for q in queries:
+                for c in q["candidates"]:
+                    if c["arxiv_id"] in requested:
+                        c["selected"] = True
+            explicit = [aid for aid in requested if aid not in known_candidates]
+            if explicit:
+                queries.append({
+                    "gap_id": 0, "query": "explicit operator authorisation", "stored": 0,
+                    "candidates": [{"arxiv_id": aid, "version": None, "title": "",
+                                    "abstract": "", "score": None, "license": "",
+                                    "gap_id": 0, "gap_query": "explicit operator authorisation",
+                                    "evidence_kind": "operator-selected publication",
+                                    "needs_runtime_or_hardware_measurement": False,
+                                    "selected": True} for aid in explicit]})
+            acquired_so_far = sum(1 for a in acquisitions if a.get("state") == "integrated")
+            remaining_acquire = max(0, max_acquire - acquired_so_far)
+            if any(c.get("selected") for q in queries for c in q["candidates"]) \
+                    and remaining_acquire > 0:
+                new_results = acquire_gap_candidates(db, queries, remaining_acquire)
+                acquisitions = acquisitions + new_results
+                already_acquired |= {a.get("arxiv_id") for a in new_results
+                                     if a.get("state") in ("integrated", "duplicate")}
+                if any(a.get("state") == "integrated" for a in new_results):
+                    revised, calls = _integrate_and_rerun(
+                        db, question, revised, url, model, semantic, calls,
+                        max_model_calls, started, deadline)
+                    gaps_now = identify_gaps(db, question, revised, max_gaps, search=True,
+                                             semantic=semantic)
+                    all_gaps = gaps_now
+                    recovered = _unique_evidence(
+                        [ev for g in gaps_now for ev in g.get("_evidence_objects", [])]
+                        + recovered)
+        else:
+            queries = []
+        iterations.append({"iteration": iteration, "gaps": _gaps_public(all_gaps),
+                           "recovered_evidence": [ev.cite() for ev in new_evidence],
+                           "queries": queries, "acquisitions": acquisitions})
+        if not queries or not any(q.get("candidates") for q in queries):
+            stop_reason = "no_relevant_evidence"
+            break
+        if calls >= max_model_calls:
+            stop_reason = "model_calls_budget"
+            break
+    else:
+        stop_reason = "iterations_exhausted"
+    # Final answer: revised when new evidence was integrated, otherwise the initial result.
+    final_result = revised
+    return {"question": question, "limits": {"iterations": max_iterations, "gaps": max_gaps,
+                                             "acquired_publications": max_acquire,
+                                             "model_calls": max_model_calls,
+                                             "deadline_s": deadline},
+            "iterations": iterations, "stop_reason": stop_reason,
+            "model_calls": calls, "latency_s": round(time.monotonic() - started, 2),
+            "initial": initial, "final": _solve_snapshot(final_result),
+            "gaps": _gaps_public(all_gaps), "gaps_initial": gaps_initial,
+            "recovered_evidence": [{"citation": ev.cite(), "paper_id": ev.paper_id,
+                                    "start": ev.start, "end": ev.end,
+                                    "text": clean_text(ev.body, 300)}
+                                   for ev in recovered],
+            "queries": queries, "acquisitions": acquisitions,
+            "remaining_limitations": _solve_remaining(all_gaps, final_result),
+            "acquire_ids": list(acquire_ids), "preview": preview,
+            "config": config_report()}
+
+
+def _unique_evidence(evidence):
+    seen, out = set(), []
+    for ev in evidence:
+        if ev.key not in seen:
+            seen.add(ev.key)
+            out.append(ev)
+    return out
+
+
+def _compose_evidence(existing, recovered, max_gaps):
+    """Keep the initial evidence intact, then append recovered evidence within a bounded pool."""
+    seen, out = set(), []
+    for ev in list(existing) + list(recovered):
+        if ev.key in seen:
+            continue
+        seen.add(ev.key)
+        out.append(ev)
+        if len(out) >= max(6, len(existing) + max_gaps * 2):
+            break
+    return out
+
+
+def _integrate_and_rerun(db, question, revised, url, model, semantic, calls,
+                         max_model_calls, started, deadline):
+    """Re-run the existing reason() once after a bounded acquisition, if budget allows."""
+    if calls >= max_model_calls or time.monotonic() - started > deadline:
+        return revised, calls
+    try:
+        rerun = reason(db, question, url=url, model=model, semantic=semantic)
+        calls += rerun.get("model_calls", 0)
+        return rerun, calls
+    except ExtractionError as exc:
+        revised = dict(revised)
+        revised["limitations"] = list(revised.get("limitations") or []) + [
+            f"Re-reasoning after acquisition failed: {exc}"]
+        return revised, calls
+
+
+def _solve_snapshot(result):
+    return {"status": result.get("status"), "answer": result.get("answer"),
+            "model_calls": result.get("model_calls"),
+            "evidence": [{"citation": ev.cite(), "paper_id": ev.paper_id, "start": ev.start,
+                          "end": ev.end, "source": ev.source, "via": ev.via,
+                          "text": clean_text(ev.body, 300)} for ev in result.get("evidence", [])],
+            "synthesis": result.get("synthesis"),
+            "verification": result.get("verification"),
+            "calculations": result.get("calculations", []),
+            "limitations": result.get("limitations", [])}
+
+
+def _gaps_public(gaps):
+    clean = [{k: v for k, v in gap.items() if not k.startswith("_")} for gap in gaps]
+    return json.loads(json.dumps(clean))
+
+
+def _solve_remaining(gaps, result):
+    out = []
+    for gap in gaps:
+        if gap.get("requires_external_info"):
+            out.append(f"gap {gap['id']} cannot be evaluated from papers alone: "
+                       f"{gap['text']} — {gap['evidence_required']}")
+        elif gap["resolution_status"] != "addressed":
+            out.append(f"gap {gap['id']} ({gap['category']}): {gap['text']}")
+    if not (result.get("evidence") or []):
+        out.append("no evidence remained for a revised answer")
+    return out
+
+
+def show_solve(record, evidence_limit=4):
+    limits = record["limits"]
+    print(f"Q: {record['question']}")
+    print(f"limits: iterations={limits['iterations']} gaps={limits['gaps']} "
+          f"acquired={limits['acquired_publications']} model_calls={limits['model_calls']}")
+    print(f"stop: {record['stop_reason']} · model calls: {record['model_calls']} · "
+          f"latency: {record['latency_s']} s")
+    print(f"initial status: {record['initial']['status']} · "
+          f"final status: {record['final']['status']}")
+    for gap in record["gaps"]:
+        print(f"  gap {gap['id']} [{gap['category']}] {gap['resolution_status']}: "
+              f"{gap['text'][:150]}")
+        print(f"     query: {gap['retrieval_query'][:150]}")
+        if gap.get("literature_query"):
+            print(f"     literature query: {gap['literature_query'][:150]}")
+        print(f"     evidence required: {gap['evidence_required'][:150]}")
+        for item in gap.get("evidence") or []:
+            print(f"     -> {item['citation']}")
+    for q in record["queries"]:
+        print(f"  gap {q['gap_id']} literature query: {q['query'][:150]} "
+              f"({len(q['candidates'])} new candidates)")
+        for c in q["candidates"]:
+            print(f"     candidate {c['arxiv_id']} score={c['score']} {c['title'][:80]}"
+                  + (" [selected]" if c.get("selected") else ""))
+    if record["acquisitions"]:
+        print("acquisitions:")
+        for a in record["acquisitions"]:
+            print(f"  {a.get('arxiv_id')} -> {a.get('state')}")
+    if record["final"].get("answer"):
+        print("\n" + record["final"]["answer"])
+    for limitation in record["remaining_limitations"]:
+        print(f"limitation: {limitation}")
+
+
 def show_reason(result, evidence_limit=4):
     print(f"Q: {result['question']}")
     print(f"route: {result['route']} · status: {result['status']} · "
@@ -4574,6 +5415,27 @@ def main(argv=None):
     p.add_argument("--model", default=LLM_MODEL, help=f"local model (default {LLM_MODEL})")
     p.add_argument("--no-semantic", action="store_true",
                    help="lexical and graph evidence only, as before KG-08")
+    sub.add_parser("config", help="show resolved runtime settings and boundary status")
+    p = sub.add_parser("solve", help="bounded gap-driven problem solving loop")
+    p.add_argument("question")
+    p.add_argument("--iterations", type=int, default=SOLVE_ITERATIONS,
+                   help=f"maximum iterations (default {SOLVE_ITERATIONS})")
+    p.add_argument("--gaps", type=int, default=SOLVE_GAPS,
+                   help=f"maximum gaps (default {SOLVE_GAPS})")
+    p.add_argument("--acquire", type=int, default=SOLVE_ACQUIRE,
+                   help=f"maximum acquired publications (default {SOLVE_ACQUIRE})")
+    p.add_argument("--model-calls", type=int, default=SOLVE_MODEL_CALLS,
+                   help=f"maximum model calls (default {SOLVE_MODEL_CALLS})")
+    p.add_argument("--deadline", type=int, default=SOLVE_DEADLINE,
+                   help=f"deadline seconds (default {SOLVE_DEADLINE})")
+    p.add_argument("--url", default=LLM_URL, help=f"local LLM endpoint (default {LLM_URL})")
+    p.add_argument("--model", default=LLM_MODEL, help=f"local model (default {LLM_MODEL})")
+    p.add_argument("--no-semantic", action="store_true",
+                   help="lexical and graph evidence only, as before KG-08")
+    p.add_argument("--acquire-id", action="append", default=[], dest="acquire_ids",
+                   help="explicitly authorise acquisition of one discovered arXiv id")
+    p.add_argument("--now", default=None, help="timestamp recorded for acquired papers")
+    p.add_argument("--json", action="store_true", help="print JSON instead of prose")
     p = sub.add_parser("reason", help="bounded scientific reasoning: plan, retrieve, verify")
     p.add_argument("question")
     p.add_argument("--budget", type=int, default=REASON_TOTAL,
@@ -4649,10 +5511,19 @@ def main(argv=None):
     p.add_argument("--now", default=None, help="timestamp recorded for this batch")
     args = ap.parse_args(argv)
 
+    report = config_report()
+    for warning in report["ambient_overrides"]:
+        print(f"CONFIG_WARNING: {warning}", file=sys.stderr)
+    if args.cmd == "config":
+        print(json.dumps(report, indent=2))
+        return 0
     # Query commands never create, migrate or backfill: inspecting a graph is not a write.
     # `backup` must also work on a graph the operator has not migrated yet — that is the one
-    # backup that matters most.
-    db = connect(args.db, migrate=args.cmd not in READ_ONLY_COMMANDS,
+    # backup that matters most. A preview `solve` (no authorised ids) is read-only too: only
+    # an explicit acquisition may write to the graph.
+    read_only = args.cmd in READ_ONLY_COMMANDS or (
+        args.cmd == "solve" and not getattr(args, "acquire_ids", None))
+    db = connect(args.db, migrate=not read_only,
                  require_current=args.cmd != "backup")
     if args.cmd == "ingest":
         from datetime import datetime, timezone
@@ -4850,6 +5721,19 @@ def main(argv=None):
                 "SELECT validation, validation_detail, count(*) FROM relations"
                 " GROUP BY 1, 2 ORDER BY 3 DESC"):
             print(f"{verdict:10s} {detail:32s} {n}")
+    elif args.cmd == "solve":
+        try:
+            record = solve(db, args.question, args.iterations, args.gaps, args.acquire,
+                           args.model_calls, args.deadline, args.url, args.model,
+                           semantic=not args.no_semantic, acquire_ids=tuple(args.acquire_ids))
+        except ExtractionError as exc:
+            print(f"LLM_FAILED: {exc}", file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(record, ensure_ascii=False, indent=2))
+        else:
+            show_solve(record)
+        return 0
     elif args.cmd == "reason":
         try:
             result = reason(db, args.question, args.budget, args.depth, args.subquestions,

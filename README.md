@@ -244,6 +244,10 @@ cp kg.local.env.example kg.local.env     # git-ignored
 
 Precedence: **CLI flag > environment > `kg.local.env` > built-in default**. The file is read at
 import; the environment is never overwritten by it. `KG_CONFIG_FILE` points at a different file.
+`python3 kg.py config` prints the resolved settings, any ambient override that conflicts with
+`kg.local.env` (the environment still wins, but is reported), the database path and the protected
+boundary state: all four required registries must be readable or the boundary fails closed and
+refuses every arXiv id.
 
 The UI and the worker read the same values, so they cannot disagree about which endpoint or
 model they use. If you point `KG_LLM_MODEL` at a different model after a paper is complete, the
@@ -294,6 +298,11 @@ python3 kg.py evidence ARXIV:2402.01306 8203 8371
 # reasoning with per-part evidence and arithmetic
 python3 kg.py reason "Estimate the 4-bit weight storage of a 4B-parameter model"
 
+# gap-driven problem solving (preview is read-only; acquire only when explicitly authorised)
+python3 kg.py solve "Develop a strategy for running a 4B model on a 6 GB GPU" --iterations 2 --gaps 5
+python3 kg.py solve "Develop a strategy for running a 4B model on a 6 GB GPU" --acquire-id 2412.06198 --acquire 1
+python3 kg.py config
+
 # maintenance
 python3 kg.py backup /path/to/backup-$(date +%Y%m%d).sqlite3
 python3 kg.py index-status
@@ -305,9 +314,11 @@ graph unchanged.
 
 ## Current Implementation Status
 
-Implemented and tested: KG-01 through KG-10 (graph, ingestion, retrieval, interface, claims,
-continuous processing, semantic retrieval, reasoning, local extractor, arXiv acquisition).
-Per-milestone acceptance reports are in `KG_0*_REPORT.md` and `KG_10_*.md`.
+Implemented and tested: KG-01 through KG-11 (graph, ingestion, retrieval, interface, claims,
+continuous processing, semantic retrieval, reasoning, local extractor, arXiv acquisition,
+gap-driven bounded solving).
+Per-milestone acceptance reports are in `KG_0*_REPORT.md`, `KG_10_*.md` and
+`KG_11_IMPLEMENTATION_REPORT.md`.
 
 Production knowledge base, measured read-only on 2026-12-15:
 
@@ -391,6 +402,14 @@ The gate is `kg.corpus_available()`, so nothing is skipped silently once the fil
   boundaries degrade canonical text, and everything downstream inherits that.
 - **More knowledge is not yet shown to help.** Adding three papers made more evidence reachable
   but did not improve the synthesised answer in the recorded comparison.
+- **Gap solving is bounded, not autonomous.** `kg.py solve` makes at most 2 iterations and 5
+  gaps (defaults), acquires only explicitly authorised ids, and still relies on lexical/semantic
+  relevance to call a gap addressed. Hardware-specific gaps are reported as requiring runtime
+  evidence rather than resolved by an arXiv paper.
+- **Embedding index after the reading-view fix.** New chunks embed the two-column reading view;
+  `semantic_evidence` accepts both the new view hash and the legacy raw-span hash so existing
+  rows remain citable until re-indexed. Re-indexing a copy changes `content_sha256` for
+  two-column sentences.
 - **The KIVI rejection counter is inflated** by the fixed worker regression (341 recorded
   rejections for that paper); the claims themselves are unaffected.
 - **Model identity across inference hosts is unestablished.** Two model names appear in the
@@ -413,7 +432,7 @@ Ordered by what the current system cannot do, not by ambition:
 5. A retrieval-quality harness on a fixed question set, so semantic changes are measured rather
    than argued.
 
-No item here is started. KG-11 does not exist.
+KG-11 (gap-driven bounded solving) is implemented; the first two items remain open.
 
 ## Licensing
 
