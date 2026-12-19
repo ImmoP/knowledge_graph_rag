@@ -303,6 +303,9 @@ python3 kg.py solve "Develop a strategy for running a 4B model on a 6 GB GPU" --
 python3 kg.py solve "Develop a strategy for running a 4B model on a 6 GB GPU" --acquire-id 2412.06198 --acquire 1
 python3 kg.py config
 
+# the same solve loop is available in the web interface: Mode → Solve
+python3 ui.py            # then Ask with Mode=Solve; inspect recommendations and approve papers explicitly
+
 # maintenance
 python3 kg.py backup /path/to/backup-$(date +%Y%m%d).sqlite3
 python3 kg.py index-status
@@ -314,11 +317,11 @@ graph unchanged.
 
 ## Current Implementation Status
 
-Implemented and tested: KG-01 through KG-11 (graph, ingestion, retrieval, interface, claims,
+Implemented and tested: KG-01 through KG-12 (graph, ingestion, retrieval, interface, claims,
 continuous processing, semantic retrieval, reasoning, local extractor, arXiv acquisition,
-gap-driven bounded solving).
-Per-milestone acceptance reports are in `KG_0*_REPORT.md`, `KG_10_*.md` and
-`KG_11_IMPLEMENTATION_REPORT.md`.
+gap-driven bounded solving, interactive knowledge expansion in the web interface).
+Per-milestone acceptance reports are in `KG_0*_REPORT.md`, `KG_10_*.md`,
+`KG_11_IMPLEMENTATION_REPORT.md` and `KG_12_IMPLEMENTATION_REPORT.md`.
 
 Production knowledge base, measured read-only on 2026-12-15:
 
@@ -406,6 +409,15 @@ The gate is `kg.corpus_available()`, so nothing is skipped silently once the fil
   gaps (defaults), acquires only explicitly authorised ids, and still relies on lexical/semantic
   relevance to call a gap addressed. Hardware-specific gaps are reported as requiring runtime
   evidence rather than resolved by an arXiv paper.
+- **Solve mode in the web interface is preview-first.** The page lists gaps, classifications and
+  arXiv recommendations; nothing is downloaded until the operator ticks publications and
+  submits the approval form. Approved items still pass the licence, duplicate and
+  protected-corpus gates. Newly integrated text is searchable immediately while claim
+  extraction stays queued, and the page labels that state *Partial enrichment* until the claim
+  run and semantic index complete.
+- **The local model endpoint is not always reachable.** Solve mode shows the retrieval evidence,
+  gaps and recommendations even when the model is unavailable, and marks the synthesis as
+  unavailable instead of fabricating an answer.
 - **Embedding index after the reading-view fix.** New chunks embed the two-column reading view;
   `semantic_evidence` accepts both the new view hash and the legacy raw-span hash so existing
   rows remain citable until re-indexed. Re-indexing a copy changes `content_sha256` for
@@ -432,7 +444,8 @@ Ordered by what the current system cannot do, not by ambition:
 5. A retrieval-quality harness on a fixed question set, so semantic changes are measured rather
    than argued.
 
-KG-11 (gap-driven bounded solving) is implemented; the first two items remain open.
+KG-11 (gap-driven bounded solving) and KG-12 (interactive knowledge expansion in the web
+interface) are implemented; the first two items remain open.
 
 ## Licensing
 

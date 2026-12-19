@@ -34,6 +34,7 @@ import kg
 
 MAX_UPLOAD = 60 * 1024 * 1024
 INGEST_LOCK = threading.Lock()   # one writer in this process; SQLite's lock covers other processes
+SOLVE_LOCK = threading.Lock()    # one interactive solve at a time; a second submission is refused
 SQUASH = re.compile(r"\s+")      # collapse runs of whitespace for display
 e = html.escape
 
@@ -128,8 +129,8 @@ def db_status(db_path):
 
 # ---------------------------------------------------------------- upload validation
 
-def multipart_parts(content_type, body):
-    """{field: (filename or None, bytes)} from one multipart/form-data body."""
+def multipart_all(content_type, body):
+    """{field: [(filename or None, bytes), ...]} preserving repeated fields."""
     if not content_type.lower().startswith("multipart/form-data"):
         raise ValueError("expected multipart/form-data")
     head = b"Content-Type: " + content_type.encode("latin-1") + b"\r\nMIME-Version: 1.0\r\n\r\n"
@@ -140,8 +141,14 @@ def multipart_parts(content_type, body):
     for part in message.iter_parts():
         name = part.get_param("name", header="content-disposition")
         if name:
-            out[name] = (part.get_filename(), part.get_payload(decode=True) or b"")
+            out.setdefault(name, []).append((part.get_filename(),
+                                             part.get_payload(decode=True) or b""))
     return out
+
+
+def multipart_parts(content_type, body):
+    """{field: (filename or None, bytes)} from one multipart/form-data body."""
+    return {name: values[-1] for name, values in multipart_all(content_type, body).items()}
 
 
 def validate_upload(filename, data):
@@ -288,18 +295,23 @@ def forms_html():
 </form></section>
 
 <section id="ask"><h2>Ask a question</h2>
-<form method="post" action="/ask" enctype="multipart/form-data" data-pending="Retrieving evidence and calling the local model">
+<form method="post" action="/ask" enctype="multipart/form-data" data-pending="Retrieving evidence and calling the local model"
+  data-pending-solve="Solving: reasoning, identifying gaps, searching arXiv — no publication is acquired automatically">
   <label>Question <input type="text" name="q" size="70" required
     placeholder="How does KTO differ from DPO?"></label>
   <label>Mode <select name="mode">
     <option value="standard">Standard answer</option>
     <option value="reason">Scientific reasoning (decompose, verify)</option>
+    <option value="solve">Solve (identify gaps, find literature, re-answer)</option>
   </select></label>
   <button type="submit">Ask</button>
   <p class="note">Hybrid retrieval (graph + full text), then {e(kg.LLM_MODEL)}. Every citation
   is checked against the retrieved spans before it is shown. Reasoning mode decomposes a
   complex question, reserves evidence per subquestion, computes bounded arithmetic and verifies
-  the result deterministically; a simple factual question still takes the standard path.</p>
+  the result deterministically; a simple factual question still takes the standard path. Solve
+  mode runs the bounded gap loop: it shows the answer, supporting evidence, knowledge gaps and
+  classifications, recommended publications with licence and gap, and unresolved questions. It
+  acquires nothing until you explicitly approve a publication below the answer.</p>
 </form></section>
 
 <section id="entities"><h2>Entity search</h2>
@@ -378,7 +390,10 @@ for (const form of document.querySelectorAll("form[data-pending]")) {{
     const t0 = Date.now();
     busy.hidden = false;
     form.querySelector("button").disabled = true;
-    const tick = () => {{ busy.textContent = form.dataset.pending +
+    const mode = form.querySelector("select[name=mode]");
+    const pending = (mode && mode.value === "solve" && form.dataset.pendingSolve)
+      || form.dataset.pending;
+    const tick = () => {{ busy.textContent = pending +
       " — " + Math.round((Date.now() - t0) / 1000) + " s"; }};
     tick(); setInterval(tick, 500);
   }});
@@ -554,6 +569,299 @@ def reason_html(db, result, question):
             + f'<br>canonical offsets <b>{ev.start}–{ev.end}</b> · region '
             f'<b>{e(ev.region or "body")}</b> · retrieved as <code>{e(ev.source)}</code></div>'
             f'<pre>{e(ev.text.strip())}</pre></div>')
+    out.append("</section>")
+    return "".join(out)
+
+
+def solve_evidence(db, record):
+    """Full canonical evidence for a solve record's cited spans, plus paper titles."""
+    titled = {r[0]: r[1] for r in paper_rows(db)}
+    texts = {}
+    out, seen = [], set()
+    sources = list(((record.get("final") or {}).get("evidence") or [])
+                   + list(record.get("recovered_evidence") or []))
+    for item in sources:
+        paper, start, end = item.get("paper_id"), item.get("start"), item.get("end")
+        if not paper or start is None or end is None:
+            continue
+        key = (paper, int(start), int(end))
+        if key in seen:
+            continue
+        seen.add(key)
+        if paper not in texts:
+            row = db.execute("SELECT canonical_path FROM papers WHERE paper_id=?",
+                             (paper,)).fetchone()
+            try:
+                texts[paper] = kg.paper_text(row[0]) if row else ""
+            except OSError:
+                texts[paper] = ""
+        text = texts[paper][key[1]:key[2]] or item.get("text", "")
+        out.append({"paper_id": paper, "start": key[1], "end": key[2], "text": text,
+                    "title": titled.get(paper, ""), "source": item.get("source", ""),
+                    "via": item.get("via", ""), "citation": f"[{paper}:{key[1]}-{key[2]}]"})
+    return out
+
+
+def solve_acquisition_html(db, results, question):
+    """Processing and indexing status after an explicitly approved acquisition."""
+    out = ['<section id="acquire-result"><h2>Approved acquisition status</h2>']
+    reanswer = (
+        '<form method="post" action="/ask" enctype="multipart/form-data" '
+        'data-pending="Solving the original question again with the newly integrated evidence" '
+        f'data-pending-solve="Solving: reasoning, identifying gaps, searching arXiv — no '
+        f'publication is acquired automatically">'
+        f'<input type="hidden" name="q" value="{e(question)}">'
+        '<input type="hidden" name="mode" value="solve">'
+        '<button type="submit">Answer the original question again</button>'
+        '<p class="note">Runs the existing solve loop again over the updated graph. Newly '
+        'integrated text evidence is searchable immediately; claim extraction may still be '
+        'queued in the background worker.</p></form>')
+    for result in results:
+        arxiv_id = result.get("arxiv_id", "")
+        state = result.get("state", "")
+        row = next((r for r in kg.acquisition_rows(db) if r["arxiv_id"] == arxiv_id), None) \
+            if kg.has_acquisitions(db) else None
+        paper = (row or {}).get("paper_id")
+        if not paper:
+            known = kg.existing_publication(db, arxiv_id) if arxiv_id else None
+            paper = known["paper_id"] if known else None
+        out.append(f'<div class="card"><div class="meta"><b>{e(arxiv_id)}</b> '
+                   f'<span class="badge {"ok" if state == "integrated" else "bad" if state == "failed" else ""}">'
+                   f'{e(state)}</span>')
+        if row:
+            out.append(f'<br>{e(row["title"][:160])} · licence: '
+                       f'{e(row["license"] or "not stated")} · reason: {e(row["reason"] or "")}')
+        elif isinstance(result.get("detail"), str):
+            out.append(f'<br><span class="detail">{e(result["detail"][:300])}</span>')
+        if paper:
+            p = db.execute("SELECT title, chars FROM papers WHERE paper_id=?", (paper,)).fetchone()
+            mentions, relations = db.execute(
+                "SELECT (SELECT count(*) FROM mentions WHERE paper_id=?),"
+                " (SELECT count(*) FROM relations WHERE paper_id=?)", (paper, paper)).fetchone()
+            searchable = db.execute("SELECT count(*) FROM search WHERE paper_id=?",
+                                    (paper,)).fetchone()[0]
+            indexed = db.execute("SELECT count(*) FROM embeddings WHERE paper_id=?",
+                                 (paper,)).fetchone()[0] if kg.has_embeddings(db) else 0
+            pending = 0
+            if kg.has_embeddings(db):
+                try:
+                    pending = len(kg.semantic_targets(db, [paper]))
+                except (sqlite3.Error, OSError, KeyError):
+                    pending = 0
+            run = db.execute(
+                "SELECT status, done, total, claims, rejected, detail, model"
+                " FROM claim_runs WHERE paper_id=?", (paper,)).fetchone()
+            done = len([i for i in str(run[1] if run else "").split(",") if i.strip().isdigit()])
+            run_status = run[0] if run else "not scheduled"
+            partial = (run_status != "COMPLETE") or pending > 0
+            label = ("Partial enrichment" if partial else "Completed enrichment")
+            out.append(
+                f'<br><code>{e(paper)}</code> · {e((p[0] if p else "")[:100])}<br>'
+                f'<b>{label}</b> — full-text index: <b>{searchable}</b> passages searchable now; '
+                f'semantic index: <b>{indexed}</b> vectors'
+                + (f' ({pending} still pending)' if pending else "") + '.<br>'
+                f'Claim extraction: <b>{e(run_status)}</b> {done}/{run[2] if run else "?"} chunks'
+                f' · {run[3] if run else 0} claims · {run[4] if run else 0} rejected'
+                + (f' · model <code>{e(run[6])}</code>' if run and run[6] else "")
+                + (f'<br><span class="detail">{e(str(run[5])[:240])}</span>'
+                   if run and run[5] else "")
+                + f'<br><a href="/claims?paper={e(quote(paper))}">claims and processing controls</a> '
+                  f'· mentions {mentions} · relations {relations}')
+            if partial:
+                out.append(
+                    '<p class="note">Text evidence and citations from this paper are available '
+                    'now. Claim extraction and/or semantic indexing is still pending; run '
+                    '<code>python3 kg.py claims-run</code> or use the paper\'s processing '
+                    'controls to continue. Claim extraction is not required before using the '
+                    'text evidence.</p>')
+        out.append("</div>")
+    out.append(reanswer)
+    out.append("</section>")
+    return "".join(out)
+
+
+def solve_html(db, record, question):
+    """Interactive knowledge expansion: answer, evidence, gaps, candidates, stop reason."""
+    final = record.get("final") or {}
+    evidence = solve_evidence(db, record)
+    index = {(ev["paper_id"], ev["start"], ev["end"]): i for i, ev in enumerate(evidence)}
+    answer_text = final.get("answer") or ""
+    answer_citations = [(m.group(1), int(m.group(2)), int(m.group(3)))
+                        for m in kg.CITATION.finditer(answer_text)]
+    invalid = [key for key in answer_citations if key not in index]
+    valid_answer = [key for key in answer_citations if key in index]
+    if invalid:
+        answer_text = kg.mark_unverified(answer_text, invalid)
+
+    def linked(text):
+        def repl(m):
+            key = (m.group(1), int(m.group(2)), int(m.group(3)))
+            i = index.get(key)
+            return (f'<a class="cite" href="#sev{i}">{m.group(0)}</a>'
+                    if i is not None else m.group(0))
+        return kg.CITATION.sub(repl, e(text))
+
+    ver = final.get("verification") or {}
+    counts = ver.get("counts") or {}
+    limitations = final.get("limitations") or []
+    out = [f'<section id="answer"><h2>Solve — interactive knowledge expansion</h2>'
+           f'<p><b>Q:</b> {e(question)}</p>'
+           f'<p class="note">Status <b>{e(final.get("status"))}</b> · explicit stop reason '
+           f'<b>{e(record.get("stop_reason"))}</b> · {record.get("model_calls", 0)} model call(s) · '
+           f'{record.get("latency_s", 0)} s · {len(evidence)} passages · '
+           f'{len(valid_answer)} answer citation(s) to retrieved spans, '
+           f'{len(invalid)} unverified in the answer · '
+           f'{counts.get("valid_citations", 0)} validated and '
+           f'{counts.get("invalid_citations", 0)} unverified across findings · '
+           f'{counts.get("flagged", 0)} flagged finding(s). '
+           + ('Preview only: no publication was acquired.' if record.get("preview")
+              else 'Explicitly approved acquisition was requested.') + '</p>']
+    model_down = any(
+        "LLM_UNAVAILABLE" in str(x)
+        for x in limitations + list(final.get("synthesis_errors") or [])
+        + list((record.get("initial") or {}).get("limitations") or [])) \
+        or str(final.get("status") or "") == "LLM_UNAVAILABLE"
+    if model_down:
+        out.append('<p class="banner bad" role="status">Local model unavailable: the graph '
+                   'search, gap list and literature recommendations below still ran, but no '
+                   'model synthesis was produced. Retrieval evidence is shown.</p>')
+    if final.get("status") == "INSUFFICIENT" or not final.get("answer"):
+        out.append('<p class="banner warn">Insufficient evidence for a grounded answer: no '
+                   'passage or calculation supports this question. Nothing is asserted.</p>')
+    else:
+        out.append(f'<h3>Evidence-grounded answer</h3><pre>{linked(answer_text)}</pre>')
+        if counts:
+            out.append('<p class="note">A validated citation proves the cited characters exist '
+                       'in the retrieved passage; it does not prove entailment. '
+                       'UNVERIFIED CITATION marks an invented or non-retrieved span.</p>')
+    if final.get("calculations"):
+        rows = "".join(
+            f'<tr><td>{e(c["label"])}</td><td><code>{e(c["expression"])}</code></td>'
+            f'<td>{c["result"]:.6g} {e(c["unit"])}</td><td>{e(c.get("assumption") or "")}</td>'
+            f'<td><span class="badge">{e(c["kind"])}</span></td></tr>'
+            for c in final["calculations"])
+        out.append('<h3>Calculations</h3><table><thead><tr><th>Quantity</th>'
+                   '<th>Expression</th><th>Result</th><th>Assumption</th><th>Kind</th></tr>'
+                   f'</thead><tbody>{rows}</tbody></table>')
+    findings = ver.get("findings") or []
+    if findings:
+        labels = {"DIRECT": "Direct scientific evidence", "DERIVED": "Derived inference",
+                  "ASSUMPTION": "Explicit assumption", "HYPOTHESIS": "Proposed hypothesis"}
+        rows = "".join(
+            f'<tr><td>{e(labels.get(f["kind"], f["kind"]))}</td><td>{linked(f["text"])}</td>'
+            f'<td>{e("; ".join(i["check"] for i in f["issues"]) or "—")}</td></tr>'
+            for f in findings)
+        out.append('<h3>Findings and verification</h3><table><thead><tr><th>Label</th>'
+                   '<th>Statement</th><th>Checked issues</th></tr></thead>'
+                   f'<tbody>{rows}</tbody></table>')
+    # Existing supporting evidence.
+    out.append(f'<h3>Supporting evidence ({len(evidence)} passages, exact canonical offsets)</h3>')
+    if not evidence:
+        out.append('<p>No passage was retrieved.</p>')
+    cited = set(valid_answer)
+    for i, ev in enumerate(evidence):
+        badge = ('<span class="badge">cited</span>' if (ev["paper_id"], ev["start"], ev["end"])
+                 in cited else '<span class="badge">retrieved · not cited</span>')
+        out.append(
+            f'<div class="card" id="sev{i}"><div class="meta"><code>{e(ev["paper_id"])}</code> · '
+            f'{e(ev["title"][:110])}{badge}<br>canonical offsets <b>{ev["start"]}–{ev["end"]}</b>'
+            + (f' · retrieved as <code>{e(ev["source"])}</code> · via <b>{e(ev["via"])}</b>'
+               if ev["via"] else "") +
+            f'<pre>{e(ev["text"].strip())}</pre></div>')
+    # Knowledge gaps and classifications.
+    gaps = record.get("gaps") or []
+    out.append(f'<h3>Identified knowledge gaps ({len(gaps)})</h3>')
+    if gaps:
+        rows = []
+        for g in gaps:
+            ev_links = "; ".join(linked(x.get("citation", "")) for x in g.get("evidence") or [])
+            rows.append(
+                f'<tr><td>{g["id"]}</td><td>{e(g["text"])}</td>'
+                f'<td><code>{e(g["category"])}</code></td>'
+                f'<td><span class="badge">{e(g["resolution_status"])}</span></td>'
+                f'<td>{e(g.get("related_subquestion") or "")}<br>'
+                f'<span class="detail">{e(g.get("why_it_matters") or "")}</span><br>'
+                f'<span class="detail">needs: {e(g.get("evidence_required") or "")}</span></td>'
+                f'<td>{ev_links or "—"}</td></tr>')
+        out.append('<table><thead><tr><th>#</th><th>Knowledge gap</th><th>Classification</th>'
+                   '<th>Resolution</th><th>Why / related / evidence required</th>'
+                   '<th>Graph evidence</th></tr></thead><tbody>'
+                   + "".join(rows) + '</tbody></table>')
+    else:
+        out.append('<p class="note">No actionable gap was identified in this run.</p>')
+    # Recommended publications for unresolved gaps.
+    queries = record.get("queries") or []
+    candidates = [c for q in queries for c in q.get("candidates") or []]
+    gap_by_id = {g["id"]: g for g in gaps}
+    out.append(f'<h3>Recommended publications ({len(candidates)})</h3>')
+    out.append('<p class="note">Recommendations are arXiv metadata ranked by relevance; '
+               'relevance orders reading and is not a scientific quality measure. Nothing is '
+               'downloaded or integrated until you explicitly select publications and approve '
+               'acquisition. Licence, duplicate and protected-publication gates are enforced '
+               'on approval; claim extraction is queued, not automatic. Licence shown as '
+               '"not stated in feed" is read from the abs page on approval.</p>')
+    errors = [(q, q.get("error")) for q in queries if q.get("error")]
+    if errors:
+        out.append('<p class="banner warn">Literature discovery unavailable for some gaps: '
+                   + e("; ".join(f"gap {q.get('gap_id')}: {err}" for q, err in errors))
+                   + '. Existing graph answer and gaps remain shown.</p>')
+    if candidates:
+        form = ['<form method="post" action="/solve_acquire" enctype="multipart/form-data" '
+                'data-pending="Acquiring approved publications, integrating and indexing">'
+                f'<input type="hidden" name="q" value="{e(question)}">']
+        for c in candidates:
+            stored_licence = c.get("license") or ""
+            level, licence_detail = kg.license_state(stored_licence)
+            if not stored_licence:
+                licence_detail = "not stated in the arXiv feed; read from the abs page on approval"
+            gap = gap_by_id.get(c.get("gap_id"))
+            gap_text = gap["text"] if gap else (c.get("gap_query") or "")
+            score = ("—" if c.get("score") is None else f'{c["score"]:.3f}')
+            form.append(
+                f'<div class="card"><label><input type="checkbox" name="acquire" '
+                f'value="{e(c["arxiv_id"])}"> <b>{e(c.get("title", ""))}</b></label> '
+                f'<code>arXiv:{e(c["arxiv_id"])}v{c.get("version") or "?"}</code> · '
+                f'relevance <b>{score}</b> · licence '
+                f'<span class="detail">{e(licence_detail)}</span> '
+                f'<span class="badge">{e(level)}</span><br>'
+                f'<span class="meta">knowledge gap #{c.get("gap_id")}: {e(gap_text[:220])}'
+                f' · query: {e(c.get("gap_query") or "")}</span>'
+                f'<details><summary class="cite">abstract</summary><pre>'
+                f'{e((c.get("abstract") or "")[:2000])}</pre></details></div>')
+        form.append(
+            f'<button type="submit">Integrate selected (at most {kg.SOLVE_ACQUIRE})</button>'
+            '<p class="note">Explicit operator approval is required. Selected publications are '
+            'downloaded and integrated through the existing pipeline; a restricted/unknown '
+            'licence, duplicate publication or protected-corpus identifier is refused. '
+            'The original question can be answered again after integration.</p></form>')
+        out.append("".join(form))
+    else:
+        out.append('<p class="note">No new publication candidates were returned for the '
+                   'unresolved gaps.</p>')
+    # Unresolved questions and limitations.
+    out.append('<h3>Remaining unresolved questions</h3>')
+    unresolved = record.get("remaining_limitations") or []
+    if unresolved:
+        out.append('<ul class="meta">' + "".join(
+            f'<li>{linked(x) if "[" in str(x) else e(str(x))}</li>' for x in unresolved) + '</ul>')
+    else:
+        out.append('<p class="note">No remaining unresolved gap was recorded.</p>')
+    if limitations:
+        out.append('<ul class="meta">' + "".join(
+            f'<li>{e(str(x))}</li>' for x in limitations) + '</ul>')
+    if record.get("acquisitions"):
+        out.append('<h3>Acquisitions in this run</h3><ul class="meta">' + "".join(
+            f'<li><code>{e(a.get("arxiv_id", ""))}</code> → {e(a.get("state", ""))}'
+            + (f': {e(str(a.get("detail"))[:240])}' if a.get("state") != "integrated" else "")
+            + '</li>' for a in record["acquisitions"]) + '</ul>')
+    out.append(
+        '<form method="post" action="/ask" enctype="multipart/form-data" '
+        'data-pending="Solving the original question again" '
+        'data-pending-solve="Solving: reasoning, identifying gaps, searching arXiv — no '
+        'publication is acquired automatically">'
+        f'<input type="hidden" name="q" value="{e(question)}">'
+        '<input type="hidden" name="mode" value="solve">'
+        '<button type="submit">Answer the original question again</button></form>')
     out.append("</section>")
     return "".join(out)
 
@@ -918,6 +1226,8 @@ class App(BaseHTTPRequestHandler):
                 return self._ingest()
             if path == "/ask":
                 return self._ask()
+            if path == "/solve_acquire":
+                return self._solve_acquire()
             if path == "/claims":
                 return self._claims()
             if path == "/index":
@@ -1130,8 +1440,44 @@ class App(BaseHTTPRequestHandler):
                 return self._render(db, ("bad", "Ask a question first."), status=400)
             finally:
                 db.close()
+        if mode not in ("standard", "reason", "solve"):
+            return self._send(400, "<p>Unknown mode.</p>")
         db = self._db()
         try:
+            if mode == "solve":
+                if not SOLVE_LOCK.acquire(blocking=False):
+                    return self._render(db, ("warn", "A solve is already running. Wait for it "
+                                                     "to finish; duplicate submission refused."),
+                                        status=409)
+                try:
+                    try:
+                        record = kg.solve(db, question, url=kg.LLM_URL, model=kg.LLM_MODEL)
+                        banner = None
+                    except kg.ExtractionError as exc:
+                        evidence, seeds = kg.retrieve(db, question)
+                        record = {
+                            "question": question, "limits": {}, "iterations": [],
+                            "stop_reason": "llm_unavailable", "model_calls": 0, "latency_s": 0,
+                            "initial": {"status": "LLM_UNAVAILABLE", "limitations": [
+                                f"LLM_UNAVAILABLE:{exc}"], "evidence": []},
+                            "final": {"status": "LLM_UNAVAILABLE", "answer": None,
+                                      "detail": str(exc),
+                                      "limitations": [f"LLM_UNAVAILABLE:{exc}"],
+                                      "evidence": [{"paper_id": ev.paper_id, "start": ev.start,
+                                                    "end": ev.end, "text": ev.text,
+                                                    "source": ev.source, "via": ev.via}
+                                                   for ev in evidence]},
+                            "gaps": [], "gaps_initial": [], "recovered_evidence": [],
+                            "queries": [], "acquisitions": [], "remaining_limitations":
+                                ["the local model was unavailable, so no reasoning or gap "
+                                 "analysis was produced"],
+                            "acquire_ids": [], "preview": True}
+                        banner = ("bad", f"Local model unavailable: {e(str(exc))}. Retrieval "
+                                         "below still shows what the graph has.")
+                    extra = solve_html(db, record, question)
+                finally:
+                    SOLVE_LOCK.release()
+                return self._render(db, banner, extra, status=503 if banner else 200)
             try:
                 if mode == "reason":
                     result = kg.reason(db, question, url=kg.LLM_URL, model=kg.LLM_MODEL)
@@ -1149,6 +1495,62 @@ class App(BaseHTTPRequestHandler):
             extra = (reason_html(db, result, question) if mode == "reason"
                      else answer_html(db, result, question))
             return self._render(db, banner, extra, status=503 if banner else 200)
+        finally:
+            db.close()
+
+    def _solve_acquire(self):
+        """Integrate only publications the operator explicitly ticked in a recommendation list."""
+        try:
+            fields = multipart_all(self.headers.get("Content-Type", ""), self._body(2 ** 20))
+        except ValueError as exc:
+            return self._send(400, f"<p>Bad request: {e(str(exc))}</p>")
+        question = (fields.get("q") or [(None, b"")])[-1][1].decode("utf-8", "replace").strip()
+        picked = []
+        for _filename, data in fields.get("acquire") or []:
+            value = data.decode("utf-8", "replace").strip()
+            if not value:
+                continue
+            try:
+                picked.append(kg.ensure_arxiv_id(value))
+            except ValueError as exc:
+                db = self._db()
+                try:
+                    return self._render(db, ("bad", f"Selection rejected: {e(str(exc))}"),
+                                        status=400)
+                finally:
+                    db.close()
+        picked = list(dict.fromkeys(picked))[:kg.SOLVE_ACQUIRE]
+        db = self._db()
+        try:
+            if not picked:
+                return self._render(db, ("warn", "Select at least one recommended publication; "
+                                                 "nothing was acquired."), status=400)
+            if not kg.has_acquisitions(db):
+                return self._render(db, ("bad", "This graph predates literature acquisition: "
+                                               "run <code>python3 kg.py migrate</code> first."),
+                                    status=400)
+            if not SOLVE_LOCK.acquire(blocking=False):
+                return self._render(db, ("warn", "An operation is already running; duplicate "
+                                                 "submission refused."), status=409)
+            try:
+                with INGEST_LOCK:
+                    try:
+                        result = kg.integrate_batch(db, picked, limit=len(picked),
+                                                    allow_restricted=False, log=lambda m: None)
+                        results = result.get("results") or []
+                        banner = ("ok" if results and all(r.get("state") == "integrated"
+                                                          for r in results) else "warn",
+                                  "Approved acquisition finished: "
+                                  + ", ".join(f"{e(r.get('arxiv_id', ''))} → {e(r.get('state', ''))}"
+                                              for r in results))
+                    except (kg.ExtractionError, ValueError, SystemExit) as exc:
+                        results = []
+                        banner = ("bad", f"Acquisition failed; the graph is unchanged: "
+                                         f"<code>{e(str(exc))}</code>")
+                extra = solve_acquisition_html(db, results, question)
+            finally:
+                SOLVE_LOCK.release()
+            return self._render(db, banner, extra, status=502 if banner[0] == "bad" else 200)
         finally:
             db.close()
 

@@ -324,3 +324,38 @@ Product work only; no new capability:
 
 Out of scope and not done: model training or replacement, a new database, corpus
 reprocessing, holdout access, a new research programme, new abstractions.
+
+## KG-12 — interactive knowledge expansion (implemented)
+
+The existing `kg.py solve` loop and acquisition pipeline are exposed through the web interface:
+
+- **Solve mode.** The question mode selector has a third option, Solve. It calls `kg.solve()`
+  (preview: no acquisition), and displays the original question, evidence-grounded answer,
+  supporting passages with canonical offsets, identified knowledge gaps with classification and
+  resolution status, recommended arXiv publications with title, abstract, relevance, licence
+  and associated gap, remaining unresolved questions, and the explicit stop reason. Citation
+  validation is the existing `kg.CITATION` check; invented spans are replaced with
+  `[UNVERIFIED CITATION]`.
+- **Explicit acquisition.** Publications are shown as checkboxes; nothing is downloaded until
+  the operator submits the approval form (`/solve_acquire`). The form calls the existing
+  `kg.integrate_batch(..., allow_restricted=False)`, so licence, duplicate, version and
+  protected-corpus gates are unchanged. A second concurrent submission, or a second Solve while
+  one is running, returns HTTP 409 instead of running twice.
+- **Enrichment status.** After integration the page reports full-text index rows, semantic
+  vectors, pending semantic targets, and the claim worker state (PENDING/RUNNING/COMPLETE with
+  chunks and claims), distinguishing **Partial enrichment** from **Completed enrichment**.
+  Claim extraction remains queued; integrated text is searchable immediately.
+- **Answer again.** The acquisition result and solve page carry a form that re-runs the
+  original question in Solve mode over the updated graph.
+
+Acceptance on copies of the production graph (`/tmp/kg12/run3`, `/tmp/kg12/run4`; repository
+graph byte-identical, `sha256 7d9d593c…`): Q1 (4B model on 6 GB VRAM) preview produced 5
+classified gaps and 15 recommendations with nothing acquired; explicit approval integrated
+CC-BY paper `2605.00519` (551 FTS rows, 171 vectors, claim run PENDING) and refused the
+restricted-licence `2610.17551`; the new paper was retrievable immediately and its passages
+appeared in the re-answer evidence pool. Q2 (FlashAttention vs FlashAttention-2) completed
+with classified gaps and no candidates; no publication was acquired. Detailed observations,
+including the limits of the local 4B model synthesis, are in `KG_12_IMPLEMENTATION_REPORT.md`.
+
+The untracked `KG_11A_PRACTICAL_REASONING_REPORT.md` was reviewed and not committed: it
+contains a private host address and local absolute paths.

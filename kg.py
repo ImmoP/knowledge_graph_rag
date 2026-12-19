@@ -5023,7 +5023,7 @@ def discover_for_gaps(db, gaps, per_gap=3, max_results=ARXIV_MAX_RESULTS, persis
                 continue
             candidates.append({
                 "arxiv_id": entry["arxiv_id"], "version": entry["version"],
-                "title": entry["title"], "abstract": entry["abstract"][:400],
+                "title": entry["title"], "abstract": entry["abstract"],
                 "score": entry.get("score"), "license": entry.get("license", ""),
                 "gap_id": gap["id"], "gap_query": query,
                 "evidence_kind": "research evidence (arXiv paper), not implementation support",
@@ -5270,7 +5270,9 @@ def _solve_snapshot(result):
             "synthesis": result.get("synthesis"),
             "verification": result.get("verification"),
             "calculations": result.get("calculations", []),
-            "limitations": result.get("limitations", [])}
+            "limitations": result.get("limitations", []),
+            "plan_errors": result.get("plan_errors", []),
+            "synthesis_errors": result.get("synthesis_errors", [])}
 
 
 def _gaps_public(gaps):
