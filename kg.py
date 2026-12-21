@@ -3396,6 +3396,243 @@ def claim_evidence(db, question, seeds, limit=12):
     return out
 
 
+# ---------------------------------------------------------------- mechanism retrieval
+#
+# A question can name a goal ("run a long-context model in 6 GB") without naming the papers or
+# mechanisms that address it. Full-text and semantic rankings answer the question's words, so
+# a paper whose mechanism vocabulary is different (KV-cache quantisation, paged KV blocks,
+# swapping) stays out. This stage follows the graph: find method/task/metric entities in the
+# question's FTS hits, take their co-occurring entities from the same sentences, then select
+# the mechanism-stating sentence for each entity. No paper id or question term is hardcoded.
+
+_MECH_NOISE = re.compile(
+    r"\bet al\b|\bproceedings\b|\bconference\b|\bworkshop\b|\bjournal\b|\barxiv\b|"
+    r"\btransactions\b|\buniversity\b|\bhttp", re.I)
+_MECH_HARDWARE = re.compile(
+    r"\b(?:nvidia|amd|intel|rtx|gtx|geforce|tesla|gpu|gpus|vram|cpu|ram|cuda|triton|"
+    r"windows|linux)\b|\b\d+\s*(?:gb|gib|mb|tb)\b", re.I)
+_MECH_GENERIC_ENTITIES = frozenset(
+    "language model language models model models language llm llms language modeling "
+    "natural language processing large language models language processing language "
+    "understanding language generation model training language identification foundation "
+    "models in-context".split())
+_MECH_MODEL_NAME = re.compile(
+    r"^(?:gpt|llama|falcon|mistral|opt|gemma|qwen|pythia|bloom|orca|vicuna|alpaca|phi|t5|"
+    r"bert|claude|gemini)(?:[-\s]?\d[\w.-]*|-(?:chat|instruct|base)[\w.-]*)?$", re.I)
+_MECH_GENERIC_TERMS = frozenset(
+    "compare comparing comparison specific detailed real world empirical data studies study "
+    "results result performance benchmark benchmarks cases case application comprehensive "
+    "evaluation metrics used information evidence known available different must such "
+    "profiles limits limited requirements needs high low new approach approaches method "
+    "methods technique techniques problem problems challenge challenges develop strategy "
+    "running longest practical using used maximum minimum achieve achievable improve "
+    "improves improved affect affects support supported length lengths have has been "
+    "demonstrated shown studied studied effective".split())
+_MECH_CUE = re.compile(
+    r"\b(?:propos\w*|present\w*|introduc\w*|develop\w*|design\w*|named|algorithm|method|"
+    r"partition\w*|quantiz\w*|swap\w*|paging|paged|manag\w*|allocat\w*|compress\w*|"
+    r"reduc\w*|block\w*|per-channel|per-token|virtual memory|offload\w*|kernel|serving|"
+    r"mapping|mechanism|consists?|allows?|operates?)\b", re.I)
+_MECH_STRONG = re.compile(
+    r"\b(?:we (?:propose|present|introduce|develop|design)|named|enabled by|organize\w*|"
+    r"partitions?|mapping between|allows storing|swapped to cpu|swap\w* to cpu|"
+    r"per-channel|per-token|block tables?|like pages|de-\s*veloped)\b", re.I)
+
+
+def _mechanism_terms(text):
+    """Question/gap terms that can seed a mechanism lookup in the graph.
+
+    Hardware terms stay in: a paper about serving memory often says CPU RAM or GPU even when
+    it never repeats the question's wording, and that co-occurrence is the bridge from an
+    implementation question to its mechanism paper.
+    """
+    return [w for w in discover_terms(text)
+            if len(w) >= 2 and w not in STOPWORDS
+            and w not in GENERIC_QUERY_TERMS and w not in GENERIC_GAP_TERMS
+            and w not in _MECH_GENERIC_TERMS and not re.fullmatch(r"\d+[a-z]*", w)]
+
+
+def _mechanism_entity(norm):
+    low = norm.casefold().strip()
+    words = low.split()
+    if len(low) < 3 or len(low) > 50 or len(words) > 5 or low in _MECH_GENERIC_ENTITIES:
+        return False
+    if _MECH_NOISE.search(low) or _MECH_HARDWARE.search(low) \
+            or _MECH_MODEL_NAME.match(low):
+        return False
+    return any(w not in STOPWORDS and w not in GENERIC_GAP_TERMS
+               and w not in GENERIC_QUERY_TERMS for w in re.findall(r"[a-z0-9]+", low))
+
+
+def _row_entities(db, paper_id, start, end):
+    return db.execute(
+        "SELECT DISTINCT en.norm_surface, en.type FROM mentions m"
+        " JOIN entities en ON en.entity_id=m.entity_id"
+        " WHERE m.paper_id=? AND m.start>=? AND m.end<=?"
+        " AND en.type IN ('method','task','metric')", (paper_id, start, end)).fetchall()
+
+
+def _entity_sentences(db, norm, limit=120):
+    """Canonical sentence spans containing this entity's mentions, with cached full text."""
+    rows = db.execute(
+        "SELECT m.paper_id, m.start, m.end FROM mentions m JOIN entities e"
+        " ON e.entity_id=m.entity_id WHERE e.norm_surface=?"
+        " ORDER BY m.paper_id, m.start LIMIT ?", (norm, limit)).fetchall()
+    texts, out, seen = {}, [], set()
+    for paper_id, start, end in rows:
+        if paper_id not in texts:
+            row = db.execute("SELECT canonical_path FROM papers WHERE paper_id=?",
+                             (paper_id,)).fetchone()
+            full = paper_text(row[0]) if row else ""
+            texts[paper_id] = (full, document_gutter(full))
+        full, gutter = texts[paper_id]
+        if not full or end > body_limit(db, paper_id):
+            continue
+        span = sentence_at(full, start, end)
+        if span is None:
+            continue
+        lo, hi = span
+        if (paper_id, lo, hi) in seen:
+            continue
+        seen.add((paper_id, lo, hi))
+        out.append((paper_id, lo, hi, full, gutter))
+    return out
+
+
+def _mechanism_sentence(db, norm, question_terms, seen):
+    """Best mechanism-stating sentence for one entity, or None."""
+    best = None
+    for paper_id, start, end, full, gutter in _entity_sentences(db, norm):
+        if any(paper_id == p and start < e and s < end for p, s, e in seen):
+            continue
+        raw = full[start:end]
+        view = split_columns(raw, gutter)
+        flat = " ".join(view.split())
+        if len(flat) < 50 or len(flat.split()) < 7 or len(flat) > 650:
+            continue
+        if TABLE_ROW.search(flat) or _MECH_NOISE.search(flat):
+            continue
+        if sum(ch.isdigit() for ch in flat) / max(1, len(flat)) > 0.20:
+            continue
+        low = flat.casefold()
+        if norm.casefold() not in low and not any(
+                v.casefold() in low for v in entity_variants(db, norm)):
+            continue
+        qhits = sum(1 for term in question_terms if term in low)
+        cue = _MECH_CUE.findall(flat).__len__()
+        score = cue * 1.2 + qhits * 0.8 + (3.0 if _MECH_STRONG.search(flat) else 0.0)
+        if re.search(r"\b(?:named|we (?:propose|present|introduce|develop|design))\b",
+                     low):
+            score += 1.5
+        if re.search(r"\b(?:table|figure|appendix)\b", low) or "•" in flat:
+            continue              # a bullet list or table row is not a mechanism statement
+        if len(flat) > 260:
+            score -= 1.5
+        if re.search(r"\b(?:this|these|such|it)\b", low[:40]):
+            score -= 0.5
+        if re.search(r"\S[ \t]{4,}\S", view):
+            score -= 3.0          # a residual column gutter still interleaves two sentences
+        lines = [line.strip() for line in view.split("\n") if line.strip()]
+        if GUTTER.search(raw) and len(lines) > 1 and len(lines[0]) < 60 \
+                and re.search(r"\b(?:is|are|was|were|of|to|and|or|the|a|an|with|for)\s*$",
+                              lines[0], re.I):
+            score -= 3.0          # the left column was cut mid-clause before the right column
+        if best is None or score > best[0]:
+            best = (score, paper_id, start, end, raw, view)
+    if not best or best[0] < 2.0:
+        return None
+    score, paper_id, start, end, raw, view = best
+    return Evidence(paper_id, start, end, raw, "sentence", origin="mechanism",
+                    view="columns" if view != raw else None, gutter=document_gutter(
+                        reason_regions(db, paper_id)[2]))
+
+
+def mechanism_evidence(db, question, limit=10, max_entities=10):
+    """Graph-guided mechanism passages for a question, independent of an embedding index.
+
+    The question's FTS hits seed method/task/metric entities; entities co-occurring with them
+    in the same sentences become candidates; the mechanism-stating sentence for each chosen
+    entity is returned at its canonical offsets. Returns [] when the question does not match
+    the corpus (e.g. an off-corpus factual question), so unrelated queries stay empty.
+    """
+    terms = _mechanism_terms(question)
+    if not terms:
+        return []
+    try:
+        rows = db.execute(
+            "SELECT kind, paper_id, start, end, text FROM search WHERE search MATCH ?"
+            " ORDER BY bm25(search) LIMIT 160",
+            (" OR ".join(f'"{t}"' for t in terms),)).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    need = min(2, len(terms))
+    direct = {}
+    for rank, (kind, paper_id, start, end, text) in enumerate(rows):
+        if kind not in ("sentence", "claim"):
+            continue
+        low = text.casefold()
+        if sum(1 for term in terms if term in low) < need:
+            continue
+        if end > body_limit(db, paper_id):
+            continue
+        weight = 1.0 / (10 + rank)
+        for norm, typ in _row_entities(db, paper_id, start, end):
+            if _mechanism_entity(norm):
+                direct[(norm, typ)] = direct.get((norm, typ), 0.0) + weight
+    if not direct:
+        return []
+
+    def type_weight(typ):
+        return 2.0 if typ == "method" else 1.1 if typ == "task" else 0.5
+
+    direct_sorted = sorted(direct.items(),
+                           key=lambda kv: -(kv[1] * type_weight(kv[0][1])))
+    top_direct = [entity for entity, _ in direct_sorted[:10]]
+    neighbours = {}
+    for norm, _typ in top_direct:
+        for paper_id, start, end, _full, _gutter in _entity_sentences(db, norm, 30):
+            for other, other_type in _row_entities(db, paper_id, start, end):
+                if other == norm or (other, other_type) in direct:
+                    continue
+                if _mechanism_entity(other):
+                    key = (other, other_type)
+                    neighbours[key] = neighbours.get(key, 0.0) + 1.0
+    combined = dict(direct)
+    for key, value in neighbours.items():
+        combined[key] = combined.get(key, 0.0) + 0.35 * value
+    ranked = [entity for entity, value in sorted(
+        combined.items(), key=lambda kv: -(kv[1] * type_weight(kv[0][1]))) if value > 0]
+    chosen = []
+    for norm, typ in top_direct:
+        if typ == "method" and norm not in {n for n, _ in chosen}:
+            chosen.append((norm, typ))
+    asked = set(_mechanism_terms(question))
+    for norm, typ in ranked:
+        if len(chosen) >= max_entities:
+            break
+        if norm in {n for n, _ in chosen} or norm in _MECH_GENERIC_ENTITIES:
+            continue
+        # Repeating a question word as an entity name ("maximum context window") or a bare
+        # model name ("gpt-4") adds no mechanism the question did not already ask for.
+        if any(word in asked for word in norm.split()):
+            continue
+        if typ == "method" and len(norm.split()) > 1 and norm not in {
+                n for n, _ in top_direct}:
+            continue
+        chosen.append((norm, typ))
+    chosen = chosen[:max_entities]
+
+    out, seen = [], set()
+    for norm, _typ in chosen:
+        ev = _mechanism_sentence(db, norm, terms, seen)
+        if ev is not None:
+            seen.add((ev.paper_id, ev.start, ev.end))
+            out.append(ev)
+            if len(out) >= limit:
+                break
+    return out
+
+
 def retrieve(db, question, budget=CONTEXT_DEFAULT, depth=2, fts_limit=40, semantic=True):
     """Evidence for one question: a fair share per requested entity, plus global rankings.
 
@@ -3434,8 +3671,9 @@ def retrieve(db, question, budget=CONTEXT_DEFAULT, depth=2, fts_limit=40, semant
     # share and never be read. With no index the fused ranking is the lexical one and its share
     # is the old one, so retrieval is exactly what it was.
     fused = reciprocal_rank_fusion([fts, semantic_rows])
-    return allocate(per_entity + [claims, graph, fused, semantic_rows],
-                    [8] * len(per_entity) + [6, 1, 2 if semantic_rows else 1, 3],
+    mechanisms = mechanism_evidence(db, question)
+    return allocate(per_entity + [mechanisms, claims, graph, fused, semantic_rows],
+                    [8] * len(per_entity) + [6, 12, 1, 2 if semantic_rows else 1, 3],
                     budget), rendered
 
 
@@ -3582,7 +3820,62 @@ def number_value(token):
         return None
 
 
-def claim_checks(sentence, cited, known=()):
+# Words that carry no claim-specific information when judging whether a cited passage
+# supports a sentence. Question words are removed separately so a passage that merely
+# repeats the question cannot validate a finding.
+SUPPORT_GENERIC = frozenset(
+    "a an the and or but if then than so such about into over under between across per via "
+    "using used use is are was were be been being am do does did done can could should would "
+    "may might will shall not no nor also more most less least only just even still yet very "
+    "much many some each other same different various several few both either neither all any "
+    "every own this that these those it its they them their there here we our you your he she "
+    "his her what which who whom whose when where why how model models language languages llm "
+    "llms context contexts window windows maximum minimum number numbers length lengths size "
+    "sizes paper papers study studies work works show shows shown report reports reported "
+    "result results performance data information evidence empirical real world specific detailed "
+    "important significant require requires required need needs provide provides provided "
+    "propose proposes proposed present presents introduce introduces introduced new novel "
+    "existing prior state art high low large small long short approach approaches method "
+    "methods task tasks technique techniques way ways problem problems challenge challenges "
+    "question questions answer answers claim claims finding findings".split())
+
+
+def _support_terms(text, exclude=()):
+    """Lower-case content words of a sentence used for a coarse support check."""
+    bare = CITATION.sub(" ", text or "")
+    excluded = {str(term).casefold() for term in exclude}
+    out = []
+    for word in WORD_PATTERN.findall(bare.casefold()):
+        if len(word) < 2 or not any(ch.isalpha() for ch in word):
+            continue
+        if word in SUPPORT_GENERIC or word in excluded or word in STOPWORDS:
+            continue
+        out.append(word)
+    return out
+
+
+def passage_supports(sentence, cited, question_terms=()):
+    """Cited passages that share no content term with the sentence are mismatches.
+
+    This is deliberately lexical and conservative: it catches an existing offset quoted for
+    an unrelated finding without claiming to prove entailment when a term overlaps. A sentence
+    with no content term left after question words are removed cannot be judged and is not
+    flagged.
+    """
+    support = set(_support_terms(sentence, question_terms))
+    if not support:
+        return []
+    specific = {term for term in support if len(term) >= 4}
+    needed = specific or support
+    missing = []
+    for ev in cited:
+        shared = needed & set(_support_terms(ev.text))
+        if not shared and len(support & set(_support_terms(ev.text))) < 2:
+            missing.append(ev)
+    return missing
+
+
+def claim_checks(sentence, cited, known=(), question_terms=()):
     """Deterministic support checks of one answer sentence against the passages it cites.
 
     Two things can be read off the characters, and nothing more: the subjects the sentence
@@ -3615,6 +3908,9 @@ def claim_checks(sentence, cited, known=()):
             if " " + word_run(name) + " " not in passage:
                 issues.append({"check": "SUBJECT_ABSENT_FROM_EVIDENCE", "subject": name,
                                "paper_id": ev.paper_id, "start": ev.start, "end": ev.end})
+    for ev in passage_supports(bare, cited, question_terms):
+        issues.append({"check": "CITATION_PASSAGE_MISMATCH", "paper_id": ev.paper_id,
+                       "start": ev.start, "end": ev.end})
     return issues
 
 
@@ -3638,12 +3934,13 @@ def attributed_names(sentence, known):
 
 
 
-def validate_answer(answer, evidence):
+def validate_answer(answer, evidence, question_terms=()):
     """Citation offset check, then deterministic claim-level checks on what it cites.
 
     A validated offset only says the range exists. Each sentence that cites evidence is also
-    checked for the subject it attributes and the numbers it states; anything that fails is
-    reported and the sentence is marked, not silently presented as supported.
+    checked for the subject it attributes, the numbers it states and whether the cited passage
+    shares any content term with the claim; anything that fails is reported and the sentence is
+    marked, not silently presented as supported.
     """
     valid, invalid = validate_citations(answer, evidence)
     by_key = {ev.key: ev for ev in evidence}
@@ -3655,7 +3952,7 @@ def validate_answer(answer, evidence):
         if not cites:
             continue
         checked += 1
-        issues = claim_checks(sentence, [by_key[c] for c in cites], known)
+        issues = claim_checks(sentence, [by_key[c] for c in cites], known, question_terms)
         findings.append({"sentence": re.sub(r"\s+", " ", sentence).strip(),
                          "citations": cites, "issues": issues})
     return valid, invalid, checked, findings
@@ -3672,7 +3969,7 @@ def mark_unsupported(answer, findings):
             kinds = sorted({i["check"].replace("_", " ").lower() for i in issues})
             sentence = sentence.rstrip() + " [UNSUPPORTED: " + "; ".join(kinds) + "]"
         out.append(sentence)
-    return answer if len(out) == 1 else " ".join(out)
+    return " ".join(out)
 
 
 def answer(db, question, budget=CONTEXT_DEFAULT, depth=2, url=LLM_URL, model=LLM_MODEL,
@@ -3689,7 +3986,8 @@ def answer(db, question, budget=CONTEXT_DEFAULT, depth=2, url=LLM_URL, model=LLM
                         {"role": "user", "content": build_prompt(db, question, evidence, seeds)}],
                        url=url, model=model)
     latency = round(time.monotonic() - started, 2)
-    valid, invalid, checked, findings = validate_answer(raw, evidence)
+    valid, invalid, checked, findings = validate_answer(raw, evidence,
+                                                          query_terms(question))
     marked = mark_unsupported(mark_unverified(raw, invalid), findings)
     return {"question": question, "evidence": evidence, "answer": marked, "raw": raw,
             "status": "OK", "seeds": seeds, "valid_citations": valid,
@@ -3739,7 +4037,7 @@ id="ARXIV:2305.18290:20260-20579"; copy that id whole inside square brackets as 
 Reply with ONE JSON object and nothing else. Every citation belongs inside its "text" string,
 immediately after the statement it supports:
 {"findings": [{"kind": "DIRECT", "text": "Statement. [ARXIV:2305.18290:20260-20579]"}],
- "conflicts": ["..."], "missing": ["..."], "answer": "..."}
+ "recommendations": ["..."], "conflicts": ["..."], "missing": ["..."], "answer": "..."}
 
 findings: one statement each, kind exactly one of
   DIRECT     - stated by the passage it cites
@@ -3767,7 +4065,11 @@ Rules:
 8. When the question asks for a design, a strategy or a complete system, list under MISSING the
    techniques such a design would need and add "not in the corpus" to every one that no
    passage mentions. Name them as absent, never as evidence.
-9. No preamble, no restating the question."""
+9. RECOMMENDATIONS: concrete actions that follow from the cited findings. Never present a
+   recommendation as a measured result, and never recommend a technique no retrieved passage
+   names. Hardware compatibility and measured runtime behaviour on a named GPU/VRAM/RAM are
+   unverified unless a passage reports that exact measurement; name them as missing/assumed.
+10. No preamble, no restating the question."""
 
 
 def complex_question(db, question):
@@ -3779,6 +4081,13 @@ def complex_question(db, question):
 
 
 def clean_text(value, limit=200):
+    if isinstance(value, dict):
+        for key in ("text", "statement", "description", "value"):
+            if isinstance(value.get(key), str):
+                value = value[key]
+                break
+        else:
+            return ""
     return re.sub(r"\s+", " ", value).strip()[:limit] if isinstance(value, str) else ""
 
 
@@ -3827,7 +4136,8 @@ def salvage_json(raw):
             pos = text.find("{", pos + 1)
             continue
         if isinstance(value, dict):
-            for key in ("findings", "missing", "conflicts", "calculations"):
+            for key in ("findings", "recommendations", "missing", "conflicts",
+                        "calculations"):
                 if isinstance(value.get(key), list):
                     data.setdefault(key, []).extend(value[key])
             for key in ("answer", "objective"):
@@ -4028,11 +4338,20 @@ def sanitize_claim(ev):
     return claim, issues
 
 
-def reason_evidence(db, plan, budget=REASON_TOTAL, depth=2, semantic=True):
-    """Reserved share of the budget per subquestion, one shared pool, one refinement round."""
+def reason_evidence(db, plan, budget=REASON_TOTAL, depth=2, semantic=True, question=""):
+    """Reserved share of the budget per subquestion, one shared pool, one refinement round.
+
+    Mechanism evidence for the original question is placed first: decomposition asks about
+    the question's parts, and a mechanism paper that answers the whole question can otherwise
+    be dropped before the synthesis call sees it.
+    """
     subs = plan["subquestions"] or [plan["objective"]]
     share = max(500, budget // len(subs))
     pool, seen, trace, refinements = [], set(), [], 0
+    for ev in mechanism_evidence(db, question or plan.get("objective", "")):
+        if ev.key not in seen:
+            seen.add(ev.key)
+            pool.append(ev)
     for sq in subs:
         found, seeds = retrieve(db, sq, share, depth, semantic=semantic)
         kept = []
@@ -4477,8 +4796,8 @@ def verify_reasoning(db, data, evidence, claims, calculations, plan, answer_text
             for token in NUMBER.findall(IDENTIFIER.sub(" ", bare)):
                 if not number_key(token.strip()) or sourced(token):
                     continue
-                # A bare small integer is a name or model number, not a quantity: "RTX 3050"
-                # in a sentence about what the papers did not measure.
+                # A bare small integer is a name or model number, not a quantity, when it
+                # appears in a sentence about what the papers did not measure.
                 if not UNITS.search(token) and not re.search(r"[.,]\d", token) \
                         and float(re.sub(r"[^\d.]", "", token) or 0) < 10:
                     continue
@@ -4490,10 +4809,19 @@ def verify_reasoning(db, data, evidence, claims, calculations, plan, answer_text
             evidence_hay = " ".join(ev.text.casefold() for ev in cited)
             if kind == "DIRECT" and terms and not any(t in evidence_hay for t in terms):
                 issues.append({"check": "CITATION_MAYBE_OFF_TOPIC"})
+        if kind in ("DIRECT", "DERIVED"):
+            for ev in passage_supports(bare, cited, question_terms):
+                issues.append({"check": "CITATION_PASSAGE_MISMATCH",
+                               "paper_id": ev.paper_id, "start": ev.start, "end": ev.end})
         for token in absent_terms(db, text, cited or evidence, question_terms):
             issues.append({"check": "TERM_NOT_IN_EVIDENCE", "term": token})
+        if any(i["check"] == "CITATION_PASSAGE_MISMATCH" for i in issues):
+            if kind == "DIRECT":
+                kind = "ASSUMPTION"
+            text = text.rstrip() + " [UNSUPPORTED: citation passage mismatch]"
         if any(i["check"] in ("INVALID_CITATION", "NO_CITATION", "NUMBER_WITHOUT_SOURCE",
-                              "CLAIM_FIELD_ABSENT") for i in issues):
+                              "CLAIM_FIELD_ABSENT", "CITATION_PASSAGE_MISMATCH")
+               for i in issues):
             flagged += 1
         findings.append({"kind": kind, "text": text, "citations": valid, "issues": issues})
     if answer_text:
@@ -4557,14 +4885,73 @@ def coverage_note(db, evidence, limit=8):
               "nothing here supports it.")
 
 
-def compose_reason(data, verification, calculations, plan, extra_missing=(), coverage=""):
-    """Final answer text: labelled findings, calculations, and what is still missing."""
+HARDWARE_QUESTION = re.compile(
+    r"\b(?:NVIDIA\s+)?(?:RTX|GTX)\s*\d{3,4}\b|"
+    r"\b\d+\s*(?:GB|GiB)(?:\s+(?:system\s+)?(?:VRAM|RAM))?\b|\b(?:VRAM|GPU)\b", re.I)
+
+
+def question_hardware(question):
+    """Named hardware quantities in the question, for an explicit unverified-compatibility note."""
+    out = []
+    for match in HARDWARE_QUESTION.finditer(question or ""):
+        text = clean_text(match.group(0), 40)
+        if text and text.casefold() not in {item.casefold() for item in out}:
+            out.append(text)
+    return out
+
+
+def hardware_compatibility_note(question):
+    hardware = question_hardware(question)
+    if not hardware:
+        return ""
+    return ("Unverified hardware compatibility: no retrieved passage measures runtime "
+            "performance or inference-engine support on " + ", ".join(hardware)
+            + "; compatibility and measured behaviour on that hardware remain unverified "
+              "until tested there.")
+
+
+NARRATIVE_KEYS = ("answer", "synthesis", "notes", "summary", "explanation", "conclusion")
+
+
+def synthesis_text(data):
+    """The model's prose narrative, under the schema key or a reasonable synonym it used."""
+    if not isinstance(data, dict):
+        return ""
+    for key in NARRATIVE_KEYS + ("strategy",):
+        text = clean_text(data.get(key), 4000)
+        if text:
+            return text
+    return ""
+
+
+def synthesis_narrative(data):
+    """The overall answer prose, but not a strategy, which is a recommendation."""
+    if not isinstance(data, dict):
+        return ""
+    for key in NARRATIVE_KEYS:
+        text = clean_text(data.get(key), 4000)
+        if text:
+            return text
+    return ""
+
+
+def compose_reason(data, verification, calculations, plan, extra_missing=(), coverage="",
+                   question=""):
+    """Final answer text: labelled findings, calculations, recommendations, and gaps."""
     parts = []
-    if data and clean_text(data.get("answer"), 4000):
-        parts.append(clean_text(data.get("answer"), 4000))
+    verified = clean_text((verification or {}).get("answer"), 4000)
+    narrative = synthesis_narrative(data)
+    if narrative:
+        parts.append(verified if verified.startswith(narrative[:80]) else narrative)
     groups = {}
     for finding in verification["findings"]:
         groups.setdefault(finding["kind"], []).append(finding)
+    if isinstance(data, dict):
+        for item in data.get("assumptions") or []:
+            text = clean_text(item, 300)
+            if text and not any(text.casefold() == f["text"].casefold()
+                                for f in groups.get("ASSUMPTION", [])):
+                groups.setdefault("ASSUMPTION", []).append({"text": text})
     labels = {"DIRECT": "Direct evidence", "DERIVED": "Derived inference",
               "ASSUMPTION": "Assumption", "HYPOTHESIS": "Proposed hypothesis"}
     for kind in ("DIRECT", "DERIVED", "ASSUMPTION", "HYPOTHESIS"):
@@ -4578,13 +4965,32 @@ def compose_reason(data, verification, calculations, plan, extra_missing=(), cov
             + (f" ({c['detail']})" if c["detail"] != f"{c['result']:.6g}" else "")
             + (f" assuming {c['assumption']}" if c["assumption"] else "")
             for c in calculations))
-    missing = []
-    for item in (data.get("missing") or []) if isinstance(data, dict) else []:
+    recommendations = []
+    for item in (data.get("recommendations") or []) if isinstance(data, dict) else []:
         text = clean_text(item, 300)
-        if text and text not in missing:
+        if text and text.casefold() not in {r.casefold() for r in recommendations}:
+            recommendations.append(text)
+    strategy = clean_text((data or {}).get("strategy"), 1500) \
+        if isinstance(data, dict) and not narrative else ""
+    if strategy and not recommendations:
+        recommendations = [verified if verified.startswith(strategy[:80]) else strategy]
+    if recommendations:
+        parts.append("Recommendations (actions derived from the cited evidence, not measured "
+                     "results):\n" + "\n".join(f"- {r}" for r in recommendations[:6]))
+    hardware = hardware_compatibility_note(question)
+    if hardware:
+        parts.append(hardware)
+    missing, seen_missing = [], set()
+    stated_missing = (data.get("missing") or data.get("missing_evidence") or []) \
+        if isinstance(data, dict) else []
+    if isinstance(stated_missing, str):
+        stated_missing = [stated_missing]
+    for item in list(stated_missing) + list(plan.get("missing") or []) \
+            + list(extra_missing):
+        text = clean_text(item, 300)
+        if text and text.casefold() not in seen_missing:
+            seen_missing.add(text.casefold())
             missing.append(text)
-    missing += list(plan.get("missing") or []) + list(extra_missing)
-    missing = list(dict.fromkeys(missing))
     if missing:
         parts.append("Missing evidence:\n" + "\n".join(f"- {m}" for m in missing[:10]))
     if coverage:
@@ -4619,7 +5025,8 @@ def reason(db, question, budget=REASON_TOTAL, depth=2, max_subquestions=REASON_S
                        "the standard answer path found no citation that supports the question"})
         return result
     plan, calls, errors = plan_question(db, question, max_subquestions, url, model)
-    evidence, trace, refinements = reason_evidence(db, plan, budget, depth, semantic)
+    evidence, trace, refinements = reason_evidence(db, plan, budget, depth, semantic,
+                                                   question=question)
     evidence, claims, quality_issues = quality_check(db, evidence)
     calculations = auto_calculations(question)
     data, synthesis_errors, model_calcs = None, [], []
@@ -4649,8 +5056,7 @@ def reason(db, question, budget=REASON_TOTAL, depth=2, max_subquestions=REASON_S
     calculation_issues = calc_problems
     calculations += model_calcs
     verification = verify_reasoning(db, data or {}, evidence, claims, calculations, plan,
-                                    clean_text((data or {}).get("answer"), 4000),
-                                    question_terms=query_terms(question))
+                                    synthesis_text(data or {}), question_terms=query_terms(question))
     # Gaps stated by the plan that the corpus cannot support, and names in the answer the
     # corpus lacks: reported as missing evidence, never used as facts.
     evidence_hay = " ".join(ev.text.casefold() for ev in evidence)
@@ -4678,7 +5084,7 @@ def reason(db, question, budget=REASON_TOTAL, depth=2, max_subquestions=REASON_S
                              + ", ".join(dict.fromkeys(absent)))
     coverage = coverage_note(db, evidence) if complex_question(db, question) else ""
     answer_text = compose_reason(data or {}, verification, calculations, plan, extra_missing,
-                                 coverage)
+                                 coverage, question)
     supported = any(f["kind"] in ("DIRECT", "DERIVED") for f in verification["findings"])
     status = "INSUFFICIENT" if not (evidence or calculations) else \
         "OK" if supported else "PARTIAL"
@@ -4689,6 +5095,10 @@ def reason(db, question, budget=REASON_TOTAL, depth=2, max_subquestions=REASON_S
     if calculations and not any(f["kind"] == "DIRECT" for f in verification["findings"]):
         limitations.append("No retrieved passage supports an empirical claim about the "
                            "calculated quantity.")
+    if question_hardware(question):
+        limitations.append("Hardware compatibility on the named hardware is unverified: no "
+                           "retrieved passage measures it; treat it as an assumption until "
+                           "tested on that hardware.")
     if any(ev.region == "appendix" for ev in evidence):
         limitations.append("Appendix passages are included for reasoning only; production "
                            "retrieval still ends at the references.")
@@ -4766,31 +5176,41 @@ def _gap_query(text, question):
 
 
 def _literature_query(text, question):
-    """arXiv query for a gap: a short AND of topic terms, without hardware model names.
+    """Specific AND query for one gap: its own mechanism terms, then the question's topic.
 
-    arXiv's query language ANDs terms, so "RTX 3050" or "develop strategy" makes almost every
-    query empty, and five or more terms rarely match a title/abstract. Two or three subject
-    terms (KV cache, context window, memory, offloading, inference) plus the gap's own topic
-    word produce useful candidates; the local ranking then orders them against the gap.
+    arXiv's query language ANDs terms, so hardware names and boilerplate make a query empty
+    while generic topic words return irrelevant papers. Take the gap's distinctive terms first
+    (two or three) and only then add the question's own mechanism terms; drop hardware names
+    and numeric model sizes, which cannot be answered by literature discovery anyway.
     """
-    subject = [w for w in query_terms(question)
-               if len(w) > 3 and w not in GENERIC_GAP_TERMS and w not in GENERIC_QUERY_TERMS
-               and not re.fullmatch(r"\d+[a-z]*", w)]
-    preferred = [w for w in subject
-                 if w in {"kv", "cache", "quantization", "quantisation", "memory", "context",
-                          "offload", "offloading", "swapping", "inference", "attention",
-                          "benchmark", "benchmarks", "offline", "offloaded", "ram"}]
-    gap_specific = [w for w in query_terms(text)
-                    if w not in GENERIC_QUERY_TERMS and w not in GENERIC_GAP_TERMS
-                    and not re.fullmatch(r"\d+[a-z]*", w)
-                    and w not in {"known", "available", "different", "specific", "must",
-                                  "such", "real", "world"}]
-    for drop in (["nvidia", "vram", "gpu", "cuda", "windows", "linux", "rtx"], []):
-        terms = list(dict.fromkeys(gap_specific[:2] + preferred[:2] + subject))
-        query = " ".join(w for w in terms if w not in drop)[:100]
-        if len(query.split()) >= 2:
-            return query
-    return " ".join(gap_specific[:2])[:100]
+    def usable(value, limit=4):
+        out = []
+        for word in discover_terms(value):
+            if len(word) < 2 or word in STOPWORDS or word in _MECH_GENERIC_TERMS:
+                continue
+            if word in GENERIC_QUERY_TERMS or word in GENERIC_GAP_TERMS \
+                    or word in {"gb", "gib", "mb", "tb", "system", "systems", "during",
+                                "usage", "impact", "similar", "setup", "setups",
+                                "grounded", "handling", "uses", "based", "papers",
+                                "diverse", "varying", "comparative", "each", "how",
+                                "what", "which"}:
+                continue
+            if re.fullmatch(r"\d+[a-z]*", word) or _MECH_HARDWARE.search(word):
+                continue
+            if word not in out:
+                out.append(word)
+            if len(out) == limit:
+                break
+        return out
+
+    gap_terms = usable(text, 3)
+    if not gap_terms:
+        return ""          # only boilerplate in the gap: discovery would be generic
+    subject = [w for w in usable(question, 4) if w not in gap_terms]
+    if len(gap_terms) < 2:
+        gap_terms += subject[:2 - len(gap_terms)]
+    terms = list(dict.fromkeys(gap_terms + subject))
+    return " ".join(terms[:4])[:100]
 
 
 def _recover_evidence(db, gap, per_gap=3, semantic=True):
@@ -4965,13 +5385,13 @@ def synthesize_with_evidence(db, question, evidence, plan, semantic=True,
         except ExtractionError as exc:
             synthesis_errors.append(f"SYNTHESIS_LLM_UNAVAILABLE:{exc}")
     verification = verify_reasoning(db, data or {}, evidence, claims, calculations, plan,
-                                    clean_text((data or {}).get("answer"), 4000),
-                                    question_terms=query_terms(question))
+                                    synthesis_text(data or {}), question_terms=query_terms(question))
     coverage = coverage_note(db, evidence)
     extra = []
     if not evidence:
         extra = ["no passage matched the question"]
-    answer_text = compose_reason(data or {}, verification, calculations, plan, extra, coverage)
+    answer_text = compose_reason(data or {}, verification, calculations, plan, extra, coverage,
+                                 question)
     supported = any(f["kind"] in ("DIRECT", "DERIVED") for f in verification["findings"])
     status = "INSUFFICIENT" if not (evidence or calculations) else (
         "OK" if supported else "PARTIAL")
@@ -4997,9 +5417,10 @@ def discover_for_gaps(db, gaps, per_gap=3, max_results=ARXIV_MAX_RESULTS, persis
     """
     queries = []
     for gap in gaps:
-        if gap["resolution_status"] == "addressed":
-            continue
-        query = gap.get("literature_query") or gap["retrieval_query"]
+        if gap["resolution_status"] == "addressed" or gap.get("requires_external_info"):
+            continue          # hardware/runtime measurements are not a literature question
+        query = gap["literature_query"] if "literature_query" in gap \
+            else gap.get("retrieval_query", "")
         if not query:
             continue
         try:
@@ -5135,7 +5556,9 @@ def solve(db, question, max_iterations=SOLVE_ITERATIONS, max_gaps=SOLVE_GAPS,
             revised = synthesize_with_evidence(db, question, evidence, before.get("plan") or {},
                                                 url=url, model=model, semantic=semantic)
             calls += revised.get("model_calls", 0)
-        discover_targets = [g for g in all_gaps if g["resolution_status"] != "addressed"]
+        discover_targets = [g for g in all_gaps
+                            if g["resolution_status"] != "addressed"
+                            and not g.get("requires_external_info")]
         keys = tuple(sorted((g["text"].casefold(), g["resolution_status"])
                             for g in discover_targets))
         if not discover_targets:

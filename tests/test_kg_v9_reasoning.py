@@ -272,3 +272,32 @@ def test_insufficient_evidence_is_reported_without_fabricating(tmp_path, monkeyp
     assert result["status"] == "INSUFFICIENT"
     assert result["answer"] is None
     assert result["model_calls"] == 1                     # no synthesis call without evidence
+
+
+def test_reported_x002_offset_is_flagged_when_the_passage_does_not_support_the_finding(
+        tmp_path, monkeypatch):
+    db = build(tmp_path, monkeypatch)
+    x002_text = ("For each model, we set the maximum number of in-context examples to "
+                 "[0, 1, 2, 4, 8, 16] and fit as many in-context examples as possible "
+                 "within the context window.")
+    x002 = kg.Evidence("X002", 325638, 325801, x002_text, "sentence")
+    question = ("Develop an evidence-grounded strategy for running a 4B language model on "
+                "an NVIDIA RTX 3050 with 6 GB VRAM.")
+    finding = ("KV-cache quantization to 2 bits lets a 4B model fit in 6 GB VRAM "
+               f"{x002.cite()}.")
+    verification = kg.verify_reasoning(
+        db, {"findings": [{"kind": "DIRECT", "text": finding}]},
+        [x002], {}, [], {}, "", question_terms=kg.query_terms(question))
+    checked = verification["findings"][0]
+    assert any(i["check"] == "CITATION_PASSAGE_MISMATCH"
+               and i["paper_id"] == "X002" and i["start"] == 325638
+               for i in checked["issues"])
+    assert checked["kind"] == "ASSUMPTION"       # a mismatched citation is not direct support
+    assert "[UNSUPPORTED: citation passage mismatch]" in checked["text"]
+    assert verification["counts"]["flagged"] == 1
+
+    valid, invalid, _checked, findings = kg.validate_answer(finding, [x002],
+                                                            kg.query_terms(question))
+    assert valid == [("X002", 325638, 325801)] and not invalid
+    assert findings[0]["issues"][0]["check"] == "CITATION_PASSAGE_MISMATCH"
+    assert "[UNSUPPORTED: citation passage mismatch]" in kg.mark_unsupported(finding, findings)

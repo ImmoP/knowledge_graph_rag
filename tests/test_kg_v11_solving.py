@@ -237,3 +237,79 @@ def test_acquire_gap_candidates_never_overrides_protected_or_licence_gates(tmp_p
     result = kg.acquire_gap_candidates(db, [{"gap_id": 1, "candidates": [
         {"arxiv_id": "2402.99999", "selected": True}]}], limit=1)
     assert result == [{"arxiv_id": "2402.99999", "state": "integrated"}]
+
+
+def test_mechanism_retrieval_follows_entity_cooccurrence_at_canonical_offsets(tmp_path,
+                                                                             monkeypatch):
+    text = (
+        "Memory accounting matters for long context. "
+        "PagedAttention partitions the cache into blocks like pages in virtual memory. "
+        "Long context workloads need memory accounting with PagedAttention.\n"
+    )
+    first = text.index("PagedAttention partitions")
+    end = text.index(".", first) + 2          # sentence_at includes the trailing space
+    db, stored = build(tmp_path, monkeypatch, text=text, mentions=[
+        ("task", "memory accounting", text.index("Memory accounting"),
+         text.index("Memory accounting") + len("Memory accounting"), 0.9),
+        ("method", "PagedAttention", first, first + len("PagedAttention"), 0.9),
+        ("task", "memory accounting", text.index("Long context workloads") + 19,
+         text.index("Long context workloads") + 36, 0.9),
+        ("method", "PagedAttention", text.rindex("PagedAttention"),
+         text.rindex("PagedAttention") + len("PagedAttention"), 0.9),
+    ])
+    evidence = kg.mechanism_evidence(db, "long context memory accounting needs")
+    chosen = [ev for ev in evidence if "PagedAttention" in ev.body]
+    assert chosen and all(stored[ev.start:ev.end] == ev.text for ev in evidence)
+    assert any(ev.start == first and ev.end == end for ev in chosen)
+    assert "partitions the cache into blocks" in chosen[0].body
+
+
+def test_literature_queries_keep_gap_mechanisms_and_never_send_hardware_gaps(tmp_path,
+                                                                             monkeypatch):
+    assert kg._literature_query(
+        "specific empirical results comparing DPO and KTO performance",
+        "Compare DPO and KTO for training language models from human preferences."
+    ) == "dpo kto training human"
+    assert kg._literature_query(
+        "the strategy must be grounded in empirical evidence",
+        "Run a 4B model on an RTX 3050.") == ""
+    hardware = kg._literature_query(
+        "memory usage on an RTX 3050 with 6 GB VRAM and 16 GB system RAM",
+        "Run a 4B model on an RTX 3050 with 6 GB VRAM and 16 GB system RAM.")
+    for token in ("rtx", "3050", "vram", "ram", "gb"):
+        assert token not in hardware.split()
+
+    called = []
+    monkeypatch.setattr(kg, "discover", lambda *a, **k: called.append(a) or [])
+    gaps = [{"id": 1, "resolution_status": "cannot_be_evaluated",
+             "requires_external_info": True, "retrieval_query": "vram memory",
+             "literature_query": "memory usage context"}]
+    assert kg.discover_for_gaps(db=None, gaps=gaps, persist=False) == []
+    assert called == []
+
+
+def test_synthesis_separates_evidence_calculations_recommendations_and_unverified_hardware():
+    calculations = kg.auto_calculations("the weight storage of a 4B model at 4-bit")
+    verification = {"findings": [
+        {"kind": "DIRECT", "text": "Tiling reduces memory traffic."},
+        {"kind": "DERIVED", "text": "Memory and storage are separate limits."},
+        {"kind": "ASSUMPTION", "text": "Runtime overhead is unknown."}]}
+    question = "Run a 4B model on an NVIDIA RTX 3050 with 6 GB VRAM and 16 GB RAM."
+    data = {"recommendations": ["Use 4-bit weights and measure the KV-cache footprint."],
+            "missing": ["runtime measurements on this GPU"]}
+    answer = kg.compose_reason(data, verification, calculations, {"missing": []},
+                               question=question)
+    for label in ("Direct evidence", "Derived inference", "Assumption", "Calculations",
+                  "Recommendations", "Unverified hardware compatibility", "Missing evidence"):
+        assert label in answer
+    assert "Use 4-bit weights" in answer
+    assert "NVIDIA RTX 3050" in answer and "6 GB VRAM" in answer
+    assert "not measured results" in answer
+
+    dict_form = kg.compose_reason(
+        {"recommendations": [{"text": "Quantize weights before loading."}],
+         "assumptions": ["The model is decoder-only."],
+         "missing": ["runtime on this GPU"]},
+        verification, calculations, {"missing": []}, question=question)
+    assert "Quantize weights before loading." in dict_form
+    assert "The model is decoder-only." in dict_form
