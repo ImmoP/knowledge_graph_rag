@@ -256,6 +256,34 @@ def test_reason_runs_two_bounded_calls_and_reports_a_cross_paper_conclusion(tmp_
     assert "Calculations" not in page                     # no arithmetic was needed
 
 
+def test_user_supplied_gpu_identifier_is_not_an_unsupported_number(tmp_path, monkeypatch):
+    db = build(tmp_path, monkeypatch)
+    passage = kg.Evidence("P", 0, 67, TEXT[:67], "sentence")
+    question = "Run a 4B model on an NVIDIA RTX 3050 with 6 GB VRAM."
+    finding = (f"FlashAttention uses tiling to reduce memory reads on RTX 3050 "
+               f"{passage.cite()}.")
+    verification = kg.verify_reasoning(
+        db, {"findings": [{"kind": "DIRECT", "text": finding}],
+             "answer": f"FlashAttention reduces memory reads on an RTX 3050 {passage.cite()}."},
+        [passage], {}, [], {}, f"FlashAttention reduces memory reads on an RTX 3050 "
+        f"{passage.cite()}.", question_terms=kg.query_terms(question))
+    checks = {i["check"] for f in verification["findings"] for i in f["issues"]}
+    assert "NUMBER_WITHOUT_SOURCE" not in checks
+    assert "[UNSUPPORTED NUMBER: 3050]" not in verification["answer"]
+
+
+def test_coverage_distinguishes_unretrieved_graph_methods_from_absent_knowledge(tmp_path,
+                                                                                 monkeypatch):
+    db = build(tmp_path, monkeypatch)
+    evidence = [kg.Evidence("P", 0, 67, TEXT[:67], "sentence")]
+    note = kg.coverage_note(db, evidence)
+    assert "Corpus coverage" in note and "flashattention" in note.casefold()
+    assert "flashattention-2" in note.casefold()
+    assert "not retrieved for this question" in note
+    assert "absent knowledge" in note
+    assert "not in the corpus" not in note
+
+
 def test_insufficient_evidence_is_reported_without_fabricating(tmp_path, monkeypatch):
     db = build(tmp_path, monkeypatch)
 

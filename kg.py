@@ -3794,7 +3794,10 @@ NUMBER = re.compile(r"(?<![\w.])(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?\s*
 # An identifier is a *name* with digits in it: GPT-2, A100, DPO, an arXiv stamp. It is a run of
 # letters and digits with an uppercase letter or an arXiv dot form, so "1.5x-2x" (a quantity
 # with a unit) and "2020" are never masked.
-IDENTIFIER = re.compile(r"\b\d{4}\.\d{4,5}\b|\b[A-Za-z][A-Za-z-]*\d+(?:[-.]\d+)*[A-Za-z]?\b"
+IDENTIFIER = re.compile(r"\b\d{4}\.\d{4,5}\b"
+                        r"|\b(?i:(?:NVIDIA\s+|AMD\s+|Intel\s+)?(?:RTX|GTX|RX|Arc)\s*"
+                        r"\d{3,4}(?:\s*(?:Ti|SUPER|XT|XTX|OC))?)\b"
+                        r"|\b[A-Za-z][A-Za-z-]*\d+(?:[-.]\d+)*[A-Za-z]?\b"
                         r"|\b[A-Z][A-Za-z]*-[A-Za-z0-9]+\b|\b[A-Z]{2,}\b"
                         r"|\b[A-Za-z]+(?:-\d+)+\b|\b[A-Z]{2,}\s+\d{3,4}\b")
 UNITS = re.compile(r"[×x%]|\b(?:[TGMK]?FLOPs?|[KMGT]B|[µm]?s)\b")
@@ -4853,13 +4856,14 @@ def coverage_note(db, evidence, limit=8):
     """Methods the retrieved passages actually evidence, and the scope of what they do not.
 
     Deterministic and corpus-derived: a method counts when a typed mention of it lies inside a
-    retrieved span and its surface is a whole word there. The note then states plainly that
-    anything outside this list is not in the corpus, which makes an absent technique an
-    acknowledged gap rather than an implied capability. Nothing is named from outside the graph.
+    retrieved span and its surface is a whole word there. The note separates methods the graph
+    contains but did not retrieve for this question from methods absent from the corpus, so a
+    retrieval miss is never reported as absent knowledge. Nothing is named from outside the
+    graph.
     """
     if not evidence:
         return ""
-    names = []
+    names, retrieved = [], set()
     for ev in evidence:
         for (norm,) in db.execute(
                 "SELECT DISTINCT e.norm_surface FROM mentions m"
@@ -4867,22 +4871,37 @@ def coverage_note(db, evidence, limit=8):
                 " WHERE m.paper_id=? AND m.type='method' AND m.start>=? AND m.end<=?"
                 " ORDER BY m.start", (ev.paper_id, ev.start, ev.end)):
             low = norm.casefold()
-            if len(low) < 4 or low in STOPWORDS or low in names:
+            if len(low) < 4 or low in STOPWORDS or low in retrieved:
                 continue
             if not re.search(r"(?<!\w)" + re.escape(low) + r"(?!\w)", ev.text.casefold()):
                 continue
-            names.append(low)
-            if len(names) == limit:
-                break
-        if len(names) == limit:
-            break
-    if not names:
+            retrieved.add(low)
+            if len(names) < limit:
+                names.append(low)
+    if not retrieved:
         return ""
-    return ("Corpus coverage (deterministic): of the methods the graph knows, only "
-            + ", ".join(sorted(names))
-            + " occur in the retrieved passages. Any other method, system, engine or "
-              "quantisation scheme a complete design would need is not in the corpus, and "
-              "nothing here supports it.")
+    known = []
+    for (norm,) in db.execute(
+            "SELECT e.norm_surface FROM mentions m"
+            " JOIN entities e ON e.entity_id=m.entity_id"
+            " WHERE e.type='method'"
+            " GROUP BY e.norm_surface ORDER BY count(*) DESC, e.norm_surface"):
+        low = norm.casefold()
+        if len(low) < 4 or low in STOPWORDS or low in known:
+            continue
+        known.append(low)
+    unretrieved = [name for name in known if name not in retrieved]
+    if unretrieved:
+        scope = (f"The graph contains {len(known)} method entities; {len(unretrieved)} are "
+                 "knowledge in the graph but not retrieved for this question (for example: "
+                 + ", ".join(unretrieved[:limit])
+                 + "), so they are not evidence here. Methods not in the graph are absent "
+                   "knowledge; nothing here supports them.")
+    else:
+        scope = ("Every method the graph contains is represented in the retrieved passages. "
+                 "Methods not in the graph are absent knowledge; nothing here supports them.")
+    return ("Corpus coverage (deterministic): the retrieved passages evidence "
+            + ", ".join(sorted(names)) + " among the methods the graph contains. " + scope)
 
 
 HARDWARE_QUESTION = re.compile(
