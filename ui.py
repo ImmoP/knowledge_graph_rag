@@ -35,8 +35,77 @@ import kg
 MAX_UPLOAD = 60 * 1024 * 1024
 INGEST_LOCK = threading.Lock()   # one writer in this process; SQLite's lock covers other processes
 SOLVE_LOCK = threading.Lock()    # one interactive solve at a time; a second submission is refused
+CLOUD_PENDING = {}               # (question, mode) -> exact payload hash shown for approval
 SQUASH = re.compile(r"\s+")      # collapse runs of whitespace for display
 e = html.escape
+
+
+# ---------------------------------------------------------------- synthesis usage and cloud approval
+
+def usage_html(result):
+    """Model, backend, latency and token usage of one synthesis result."""
+    usage = result.get("usage") or {}
+    backend = result.get("backend") or usage.get("backend") or "local"
+    model = result.get("model") or usage.get("model") or "unknown"
+    parts = [f"Backend <b>{e(str(backend))}</b>", f"model <code>{e(str(model))}</code>"]
+    if usage.get("latency_s") is not None:
+        parts.append(f"model latency <b>{e(str(usage['latency_s']))}</b> s")
+    if usage.get("total_tokens") is not None:
+        parts.append(f"tokens <b>{usage.get('prompt_tokens')}</b> prompt + "
+                     f"<b>{usage.get('completion_tokens')}</b> completion = "
+                     f"<b>{usage['total_tokens']}</b>")
+    elif usage.get("budget_tokens") is not None:
+        parts.append(f"cloud tokens used so far <b>{usage['budget_tokens']}</b>")
+    if usage.get("call_number"):
+        parts.append(f"cloud calls <b>{usage['call_number']}</b>/"
+                     f"{usage.get('max_calls')}")
+    if usage.get("cached"):
+        parts.append("replayed from an approved payload (not re-transmitted)")
+    if usage.get("payload_sha256"):
+        parts.append(f"payload <code>{e(usage['payload_sha256'][:16])}…</code>")
+    return " · ".join(parts)
+
+
+def cloud_approval_html(db, question, mode, info, changed=False):
+    """The exact payload that would be transmitted to the cloud, and the approval form.
+
+    Nothing is sent until this form is submitted; the submitted hash must match this payload.
+    """
+    messages = info.get("messages") or []
+    rendered = "".join(
+        f'<p class="meta"><b>{e(str(m.get("role", "message")))}</b></p>'
+        f'<pre>{e(str(m.get("content", "")))}</pre>' for m in messages)
+    warning = ('<p class="banner warn" role="status">The local preparation produced a '
+               'different payload than the one you approved; review and approve this exact '
+               'payload, or cancel. Nothing was transmitted.</p>' if changed else "")
+    title = "Scientific reasoning" if mode == "reason" else "Solve"
+    return (
+        f'<section id="cloud-approval"><h2>Cloud synthesis approval — {e(title)}</h2>'
+        + warning +
+        '<p class="note">The local retrieval pipeline has run. The payload below is the '
+        'exact request that would be sent to Ollama Cloud, including the question and the '
+        'retrieved evidence passages. No full document, database or credential is included.</p>'
+        f'<p><b>Question:</b> {e(question)}</p>'
+        f'<p class="meta">Endpoint <code>{e(info["endpoint"])}</code> · model '
+        f'<code>{e(info["model"])}</code> · payload <b>{info["payload_bytes"]}</b> bytes · '
+        f'SHA-256 <code>{e(info["payload_sha256"])}</code> · cloud call '
+        f'{info["call_number"]} of at most {info["max_calls"]}</p>'
+        '<h3>Exact evidence payload that would be transmitted</h3>'
+        + rendered +
+        '<details><summary class="cite">exact JSON request body (credential header excluded)'
+        f'</summary><pre>{e(info["payload"])}</pre></details>'
+        '<form method="post" action="/ask" enctype="multipart/form-data" '
+        'data-pending="Sending the approved payload to Ollama Cloud and verifying the answer">'
+        f'<input type="hidden" name="q" value="{e(question)}">'
+        f'<input type="hidden" name="mode" value="{e(mode)}">'
+        '<input type="hidden" name="backend" value="cloud">'
+        f'<input type="hidden" name="approve_payload" value="{e(info["payload_sha256"])}">'
+        '<button type="submit">Approve and send this exact payload</button>'
+        ' <a href="/">Cancel — send nothing</a>'
+        '<p class="note">Approval applies only to this payload. Any subsequent cloud call '
+        'shows its own payload and requires its own approval. Your API key is read from '
+        '<code>KG_CLOUD_LLM_API_KEY</code> and is never displayed or logged.</p></form>'
+        '</section>')
 
 
 # ---------------------------------------------------------------- service availability
@@ -304,6 +373,10 @@ def forms_html():
     <option value="reason">Scientific reasoning (decompose, verify)</option>
     <option value="solve">Solve (identify gaps, find literature, re-answer)</option>
   </select></label>
+  <label>Reasoning backend <select name="backend">
+    <option value="local"{' selected' if kg.REASON_BACKEND != 'cloud' else ''}>Local (default, offline)</option>
+    <option value="cloud"{' selected' if kg.REASON_BACKEND == 'cloud' else ''}>Cloud (requires exact payload approval)</option>
+  </select></label>
   <button type="submit">Ask</button>
   <p class="note">Hybrid retrieval (graph + full text), then {e(kg.LLM_MODEL)}. Every citation
   is checked against the retrieved spans before it is shown. Reasoning mode decomposes a
@@ -311,7 +384,11 @@ def forms_html():
   the result deterministically; a simple factual question still takes the standard path. Solve
   mode runs the bounded gap loop: it shows the answer, supporting evidence, knowledge gaps and
   classifications, recommended publications with licence and gap, and unresolved questions. It
-  acquires nothing until you explicitly approve a publication below the answer.</p>
+  acquires nothing until you explicitly approve a publication below the answer. The reasoning
+  backend applies to Reasoning and Solve: local is the default and never falls back to cloud.
+  Cloud synthesis first displays the question and exact evidence payload and transmits nothing
+  until you approve that specific payload; local retrieval and citation validation are the
+  same in both modes.</p>
 </form></section>
 
 <section id="entities"><h2>Entity search</h2>
@@ -425,7 +502,7 @@ def answer_html(db, result, question):
     else:
         out.append(f'<pre>{body}</pre>')
         out.append(
-            f'<p class="note">Graph seeds: {e(seeds)}.<br>'
+            f'<p class="note">{usage_html(result)}<br>Graph seeds: {e(seeds)}.<br>'
             f'Validated citation references: <b>{len(result.get("valid_citations", []))}</b> · '
             f'unverified, replaced with <code>[UNVERIFIED CITATION]</code>: '
             f'<b>{len(result.get("invalid_citations", []))}</b>.</p>'
@@ -500,7 +577,8 @@ def reason_html(db, result, question):
            f'call(s) · {result["latency_s"]} s end to end · {len(evidence)} passages · '
            f'{counts.get("valid_citations", 0)} validated and '
            f'{counts.get("invalid_citations", 0)} unverified citations · '
-           f'{counts.get("flagged", 0)} flagged finding(s).</p>']
+           f'{counts.get("flagged", 0)} flagged finding(s).</p>'
+           f'<p class="note">{usage_html(result)}</p>']
     if plan:
         items = "".join(
             f'<li><b>{e(field)}:</b> {e("; ".join(plan.get(field) or []))}</li>'
@@ -715,14 +793,16 @@ def solve_html(db, record, question):
            f'{counts.get("invalid_citations", 0)} unverified across findings · '
            f'{counts.get("flagged", 0)} flagged finding(s). '
            + ('Preview only: no publication was acquired.' if record.get("preview")
-              else 'Explicitly approved acquisition was requested.') + '</p>']
+              else 'Explicitly approved acquisition was requested.') + '</p>',
+           f'<p class="note">{usage_html(record)}</p>']
     model_down = any(
         "LLM_UNAVAILABLE" in str(x)
         for x in limitations + list(final.get("synthesis_errors") or [])
         + list((record.get("initial") or {}).get("limitations") or [])) \
         or str(final.get("status") or "") == "LLM_UNAVAILABLE"
     if model_down:
-        out.append('<p class="banner bad" role="status">Local model unavailable: the graph '
+        label = "Cloud" if record.get("backend") == "cloud" else "Local"
+        out.append(f'<p class="banner bad" role="status">{label} model unavailable: the graph '
                    'search, gap list and literature recommendations below still ran, but no '
                    'model synthesis was produced. Retrieval evidence is shown.</p>')
     if final.get("status") == "INSUFFICIENT" or not final.get("answer"):
@@ -1424,10 +1504,16 @@ class App(BaseHTTPRequestHandler):
 
     def _ask(self):
         mode = "standard"
+        backend = "local"
+        approve_hash = ""
         try:
             fields = multipart_parts(self.headers.get("Content-Type", ""), self._body(2 ** 20))
             question = fields.get("q", (None, b""))[1].decode("utf-8", "replace").strip()
             mode = fields.get("mode", (None, b"standard"))[1].decode("utf-8", "replace").strip()
+            backend = fields.get("backend", (None, b"local"))[1].decode(
+                "utf-8", "replace").strip() or "local"
+            approve_hash = fields.get("approve_payload", (None, b""))[1].decode(
+                "utf-8", "replace").strip()
         except ValueError as exc:
             db = self._db()
             try:
@@ -1440,10 +1526,32 @@ class App(BaseHTTPRequestHandler):
                 return self._render(db, ("bad", "Ask a question first."), status=400)
             finally:
                 db.close()
-        if mode not in ("standard", "reason", "solve"):
-            return self._send(400, "<p>Unknown mode.</p>")
+        if mode not in ("standard", "reason", "solve") or backend not in ("local", "cloud"):
+            return self._send(400, "<p>Unknown mode or reasoning backend.</p>")
+        if backend == "cloud" and mode not in ("reason", "solve"):
+            return self._send(400, "<p>Cloud synthesis is available in Reasoning and Solve "
+                                   "modes only.</p>")
         db = self._db()
         try:
+            # One pending approval at a time, tied to the exact payload shown. The hash is
+            # consumed by the request that approves it; a later different payload needs its
+            # own approval unless it was already transmitted in this process (cached).
+            pending = CLOUD_PENDING.get((question, mode)) or {}
+            expected = pending.get("hash")
+            approved = bool(approve_hash) and approve_hash == expected
+            approve = kg.payload_approver([approve_hash]) if approved else None
+            prepared = pending.get("prepared") if approved else None
+            budget = kg.new_cloud_budget()
+
+            def pending_page(info, changed=False):
+                CLOUD_PENDING[(question, mode)] = {"hash": info["payload_sha256"],
+                                                   "prepared": prepared_holder[0]}
+                return self._render(db, ("warn", "Cloud synthesis awaits explicit approval — "
+                                                 "nothing was transmitted."),
+                                    cloud_approval_html(db, question, mode, info, changed))
+
+            prepared_holder = [prepared]
+
             if mode == "solve":
                 if not SOLVE_LOCK.acquire(blocking=False):
                     return self._render(db, ("warn", "A solve is already running. Wait for it "
@@ -1451,9 +1559,26 @@ class App(BaseHTTPRequestHandler):
                                         status=409)
                 try:
                     try:
-                        record = kg.solve(db, question, url=kg.LLM_URL, model=kg.LLM_MODEL)
+                        if backend == "cloud" and prepared is None:
+                            prep = kg.prepare_reason(db, question, url=kg.LLM_URL,
+                                                     model=kg.LLM_MODEL)
+                            if prep.get("messages"):
+                                info = kg.cloud_payload_info(prep["messages"])
+                                if approved and approve and approve(info):
+                                    prepared = prepared_holder[0] = prep
+                                else:
+                                    prepared_holder[0] = prep
+                                    CLOUD_PENDING[(question, mode)] = {
+                                        "hash": info["payload_sha256"], "prepared": prep}
+                                    return pending_page(info, bool(approve_hash))
+                        record = kg.solve(db, question, url=kg.LLM_URL, model=kg.LLM_MODEL,
+                                          backend=backend, approve=approve,
+                                          cloud_budget=budget, prepared=prepared)
                         banner = None
+                    except kg.ApprovalRequired as exc:
+                        return pending_page(exc.info, bool(approve_hash))
                     except kg.ExtractionError as exc:
+                        CLOUD_PENDING.pop((question, mode), None)
                         evidence, seeds = kg.retrieve(db, question)
                         record = {
                             "question": question, "limits": {}, "iterations": [],
@@ -1469,10 +1594,13 @@ class App(BaseHTTPRequestHandler):
                                                    for ev in evidence]},
                             "gaps": [], "gaps_initial": [], "recovered_evidence": [],
                             "queries": [], "acquisitions": [], "remaining_limitations":
-                                ["the local model was unavailable, so no reasoning or gap "
+                                ["the model was unavailable, so no reasoning or gap "
                                  "analysis was produced"],
-                            "acquire_ids": [], "preview": True}
-                        banner = ("bad", f"Local model unavailable: {e(str(exc))}. Retrieval "
+                            "acquire_ids": [], "preview": True, "backend": backend,
+                            "model": kg.LLM_CLOUD_MODEL if backend == "cloud"
+                            else kg.LLM_MODEL, "usage": {}}
+                        label = "Cloud" if backend == "cloud" else "Local"
+                        banner = ("bad", f"{label} model unavailable: {e(str(exc))}. Retrieval "
                                          "below still shows what the graph has.")
                     extra = solve_html(db, record, question)
                 finally:
@@ -1480,18 +1608,41 @@ class App(BaseHTTPRequestHandler):
                 return self._render(db, banner, extra, status=503 if banner else 200)
             try:
                 if mode == "reason":
-                    result = kg.reason(db, question, url=kg.LLM_URL, model=kg.LLM_MODEL)
+                    if backend == "cloud" and prepared is None:
+                        prep = kg.prepare_reason(db, question, url=kg.LLM_URL,
+                                                 model=kg.LLM_MODEL)
+                        if prep.get("messages"):
+                            info = kg.cloud_payload_info(prep["messages"])
+                            if approved and approve and approve(info):
+                                prepared = prepared_holder[0] = prep
+                            else:
+                                prepared_holder[0] = prep
+                                CLOUD_PENDING[(question, mode)] = {
+                                    "hash": info["payload_sha256"], "prepared": prep}
+                                return pending_page(info, bool(approve_hash))
+                    result = kg.reason(db, question, url=kg.LLM_URL, model=kg.LLM_MODEL,
+                                       backend=backend, approve=approve, cloud_budget=budget,
+                                       prepared=prepared)
                     banner = None
                 else:
                     result = kg.answer(db, question, url=kg.LLM_URL, model=kg.LLM_MODEL)
                     banner = None
+            except kg.ApprovalRequired as exc:
+                return pending_page(exc.info, bool(approve_hash))
             except kg.ExtractionError as exc:
+                CLOUD_PENDING.pop((question, mode), None)
                 evidence, seeds = kg.retrieve(db, question)
                 result = {"question": question, "evidence": evidence, "answer": None,
                           "status": "LLM_UNAVAILABLE", "detail": str(exc),
-                          "valid_citations": [], "invalid_citations": [], "seeds": seeds}
-                banner = ("bad", f"Local model unavailable: {e(str(exc))}. Retrieval below "
+                          "valid_citations": [], "invalid_citations": [], "seeds": seeds,
+                          "backend": backend,
+                          "model": kg.LLM_CLOUD_MODEL if backend == "cloud"
+                          else kg.LLM_MODEL, "usage": {}}
+                label = "Cloud" if backend == "cloud" else "Local"
+                banner = ("bad", f"{label} model unavailable: {e(str(exc))}. Retrieval below "
                                  "still shows what the graph has.")
+            if result.get("backend") == "cloud":
+                CLOUD_PENDING.pop((question, mode), None)
             extra = (reason_html(db, result, question) if mode == "reason"
                      else answer_html(db, result, question))
             return self._render(db, banner, extra, status=503 if banner else 200)

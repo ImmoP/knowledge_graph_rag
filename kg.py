@@ -1560,7 +1560,12 @@ def config_report():
     Reads the local config file and the environment without opening or mutating the graph.
     """
     file_values = _local_config_values(CONFIG_FILE)
-    ambient = [f"{k}: ambient {os.environ[k]!r} overrides {Path(CONFIG_FILE).name} {v!r}"
+    def shown(key, value):
+        secret = any(word in key.upper() for word in ("KEY", "TOKEN", "SECRET", "PASSWORD"))
+        return "<redacted>" if secret and value else repr(value)
+
+    ambient = [f"{k}: ambient {shown(k, os.environ[k])} overrides "
+               f"{Path(CONFIG_FILE).name} {shown(k, v)}"
                for k, v in file_values.items()
                if k in os.environ and os.environ[k] != v]
     ids, known = protected_arxiv_ids()
@@ -1573,6 +1578,13 @@ def config_report():
         "llm_model": LLM_MODEL,
         "local_config": str(CONFIG_FILE),
         "ambient_overrides": ambient,
+        "reason_backend_default": REASON_BACKEND,
+        "cloud_llm_url": LLM_CLOUD_URL,
+        "cloud_llm_model": LLM_CLOUD_MODEL,
+        "cloud_llm_key_configured": bool(LLM_CLOUD_API_KEY),
+        "cloud_llm_timeout": LLM_CLOUD_TIMEOUT,
+        "cloud_llm_max_calls": LLM_CLOUD_MAX_CALLS,
+        "cloud_llm_max_tokens": LLM_CLOUD_MAX_TOKENS,
         "protected_ids": len(ids),
         "protected_known": known,
         "protected_registries_required": len(PROTECTED_REGISTRIES),
@@ -2350,6 +2362,17 @@ SPAN_AROUND = 120             # characters around a mention turned into a passag
 LLM_URL = os.environ.get("KG_LLM_URL") or "http://127.0.0.1:11434/api/chat"
 LLM_MODEL = os.environ.get("KG_LLM_MODEL") or "qwen3:4b-instruct"
 LLM_TIMEOUT = int(os.environ.get("KG_LLM_TIMEOUT") or 180)
+# KG-14: optional Ollama Cloud synthesis backend. Local is the default; the cloud endpoint is
+# used only for an explicitly approved synthesis payload, never by claim extraction or embeddings.
+REASON_BACKEND = (os.environ.get("KG_REASON_BACKEND") or "local").strip().lower()
+if REASON_BACKEND not in ("local", "cloud"):
+    REASON_BACKEND = "local"
+LLM_CLOUD_URL = os.environ.get("KG_CLOUD_LLM_URL") or "https://ollama.com/api/chat"
+LLM_CLOUD_MODEL = os.environ.get("KG_CLOUD_LLM_MODEL") or "deepseek-v4.1-flash:1214"
+LLM_CLOUD_API_KEY = os.environ.get("KG_CLOUD_LLM_API_KEY") or ""
+LLM_CLOUD_TIMEOUT = int(os.environ.get("KG_CLOUD_LLM_TIMEOUT") or 180)
+LLM_CLOUD_MAX_CALLS = int(os.environ.get("KG_CLOUD_LLM_MAX_CALLS") or 4)
+LLM_CLOUD_MAX_TOKENS = int(os.environ.get("KG_CLOUD_LLM_MAX_TOKENS") or 4096)
 
 
 GUTTER = re.compile(r"(?<=\S)( {3,})(?=\S)")
@@ -3743,21 +3766,162 @@ def build_prompt(db, question, evidence, seeds):
     return "\n\n".join(parts)
 
 
-def llm_chat(messages, url=LLM_URL, model=LLM_MODEL, num_predict=None):
-    """One non-streaming local completion. No cloud, no credentials in the code."""
+# Most recent real llm_chat usage (model, tokens, latency). Fakes and tests never touch it.
+LAST_USAGE = {}
+
+
+def chat_payload(messages, model, num_predict=None):
+    """Exact JSON request body for one non-streaming completion (shared by local and cloud)."""
     options = {"temperature": 0.1}
     if num_predict:      # an extraction call is bounded; a table makes the model ramble
         options["num_predict"] = num_predict
-    payload = json.dumps({"model": model, "stream": False, "think": False,
-                          "options": options,
-                          "messages": messages}, ensure_ascii=False).encode()
-    request = urllib.request.Request(url, data=payload, method="POST",
-                                     headers={"Content-Type": "application/json"})
+    return json.dumps({"model": model, "stream": False, "think": False,
+                       "options": options,
+                       "messages": messages}, ensure_ascii=False).encode()
+
+
+def llm_chat(messages, url=LLM_URL, model=LLM_MODEL, num_predict=None,
+             api_key=None, timeout=None, metadata=None):
+    """One non-streaming completion over the existing Ollama chat seam.
+
+    No credential is stored here: `api_key` is passed by the caller for a cloud call and is
+    sent only as a request header. `metadata`, when given, receives model and provider token
+    usage; no header or key is ever copied into it or into an error message.
+    """
+    payload = chat_payload(messages, model, num_predict)
+    headers = {"Content-Type": "application/json"}
+    if api_key:
+        headers["Authorization"] = "Bearer " + api_key
+    request = urllib.request.Request(url, data=payload, method="POST", headers=headers)
+    started = time.monotonic()
     try:
-        with urllib.request.urlopen(request, timeout=LLM_TIMEOUT) as response:
-            return json.loads(response.read().decode("utf-8"))["message"]["content"]
+        with urllib.request.urlopen(request, timeout=timeout or LLM_TIMEOUT) as response:
+            body = json.loads(response.read().decode("utf-8"))
+        content = body["message"]["content"]
+        prompt_tokens = body.get("prompt_eval_count")
+        completion_tokens = body.get("eval_count")
+        usage = {
+            "model": body.get("model") or model,
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": (prompt_tokens + completion_tokens
+                             if prompt_tokens is not None and completion_tokens is not None
+                             else None),
+            "latency_s": round(time.monotonic() - started, 2),
+        }
+        LAST_USAGE.clear()
+        LAST_USAGE.update(usage)
+        if metadata is not None:
+            metadata.update(usage)
+        return content
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = exc.read().decode("utf-8", "replace")[:240]
+        except OSError:
+            detail = ""
+        raise ExtractionError(f"LLM_UNAVAILABLE:{url}:HTTP {exc.code}"
+                              + (f":{detail}" if detail else ""))
     except (urllib.error.URLError, KeyError, json.JSONDecodeError, OSError) as exc:
         raise ExtractionError(f"LLM_UNAVAILABLE:{url}:{exc}")
+
+
+class ApprovalRequired(RuntimeError):
+    """A cloud synthesis payload was not approved; nothing was transmitted."""
+
+    def __init__(self, info):
+        super().__init__("CLOUD_TRANSMISSION_NOT_APPROVED")
+        self.info = info
+
+
+# Exact payloads already approved and transmitted in this process. A repeat of the same
+# payload (same endpoint, model, options and messages) is replayed without a new transmission,
+# so a multi-step approval flow never uploads or bills an earlier payload twice.
+CLOUD_CACHE = {}
+
+
+def new_cloud_budget():
+    return {"calls": 0, "max_calls": max(0, LLM_CLOUD_MAX_CALLS), "tokens": 0}
+
+
+def cloud_payload_info(messages, num_predict=None, budget=None):
+    """The exact request that a cloud synthesis call would send, without sending it."""
+    tokens = LLM_CLOUD_MAX_TOKENS if num_predict is None else \
+        max(1, min(num_predict, LLM_CLOUD_MAX_TOKENS))
+    payload = chat_payload(messages, LLM_CLOUD_MODEL, tokens)
+    budget = budget or new_cloud_budget()
+    return {
+        "backend": "cloud",
+        "endpoint": LLM_CLOUD_URL,
+        "model": LLM_CLOUD_MODEL,
+        "num_predict": tokens,
+        "call_number": budget["calls"] + 1,
+        "max_calls": budget["max_calls"],
+        "payload_sha256": hashlib.sha256(payload).hexdigest(),
+        "payload_bytes": len(payload),
+        "payload": payload.decode("utf-8"),
+        "messages": messages,
+    }
+
+
+def synthesis_chat(db, messages, backend="local", num_predict=None, approve=None, budget=None,
+                   url=LLM_URL, model=LLM_MODEL):
+    """One synthesis call through the existing llm_chat seam.
+
+    Local is the default and never falls back to cloud. A cloud call requires a matching
+    approval callback for the exact payload, a configured key, a bounded call/token budget and
+    its own timeout. Returns (content, usage metadata).
+    """
+    if backend not in ("local", "cloud"):
+        raise ExtractionError(f"UNKNOWN_REASONING_BACKEND:{backend}")
+    if backend == "local":
+        LAST_USAGE.clear()
+        started = time.monotonic()
+        with ollama_lock(db, blocking=True):
+            raw = llm_chat([dict(m) for m in messages], url=url, model=model,
+                           num_predict=num_predict)
+        usage = {"backend": "local", "model": LAST_USAGE.get("model") or model,
+                 "latency_s": round(time.monotonic() - started, 2),
+                 "prompt_tokens": LAST_USAGE.get("prompt_tokens"),
+                 "completion_tokens": LAST_USAGE.get("completion_tokens"),
+                 "total_tokens": LAST_USAGE.get("total_tokens"),
+                 "payload_sha256": None}
+        return raw, usage
+    if not LLM_CLOUD_API_KEY:
+        raise ExtractionError("CLOUD_API_KEY_MISSING:set KG_CLOUD_LLM_API_KEY")
+    budget = budget if budget is not None else new_cloud_budget()
+    if budget["calls"] >= budget["max_calls"]:
+        raise ExtractionError(f"CLOUD_CALL_LIMIT:{budget['max_calls']}")
+    info = cloud_payload_info(messages, num_predict, budget)
+    cache_key = (LLM_CLOUD_URL, info["payload_sha256"])
+    # An exact payload approved and transmitted earlier in this process is replayed from
+    # memory: no second transmission, no second approval needed because nothing is sent.
+    cached = CLOUD_CACHE.get(cache_key)
+    if cached is not None:
+        meta = dict(cached[1])
+        meta["cached"] = True
+        return cached[0], meta
+    if approve is None or approve(info) is not True:
+        raise ApprovalRequired(info)
+    meta = {}
+    budget["calls"] += 1
+    raw = llm_chat([dict(m) for m in messages], url=LLM_CLOUD_URL, model=LLM_CLOUD_MODEL,
+                   num_predict=info["num_predict"], api_key=LLM_CLOUD_API_KEY,
+                   timeout=LLM_CLOUD_TIMEOUT, metadata=meta)
+    meta.update({"backend": "cloud", "payload_sha256": info["payload_sha256"],
+                 "call_number": budget["calls"], "max_calls": budget["max_calls"]})
+    meta.setdefault("model", LLM_CLOUD_MODEL)
+    budget["tokens"] += meta.get("total_tokens") or 0
+    meta["budget_tokens"] = budget["tokens"]
+    if len(CLOUD_CACHE) >= 16:
+        CLOUD_CACHE.pop(next(iter(CLOUD_CACHE)))
+    CLOUD_CACHE[cache_key] = (raw, dict(meta))
+    return raw, meta
+
+
+def payload_approver(hashes):
+    """Approve only a payload whose full SHA-256 equals an operator-supplied hash."""
+    wanted = {h.strip().lower() for h in hashes or () if h and h.strip()}
+    return lambda info: info["payload_sha256"].lower() in wanted
 
 
 CITATION = re.compile(r"\[([A-Za-z][\w.:-]*):(\d+)-(\d+)\]")
@@ -3975,28 +4139,45 @@ def mark_unsupported(answer, findings):
     return " ".join(out)
 
 
-def answer(db, question, budget=CONTEXT_DEFAULT, depth=2, url=LLM_URL, model=LLM_MODEL,
-           semantic=True):
+def prepare_answer(db, question, budget=CONTEXT_DEFAULT, depth=2, semantic=True):
+    """Local retrieval and exact synthesis messages for one fast answer (no model call)."""
     evidence, seeds = retrieve(db, question, budget, depth, semantic=semantic)
     if not evidence:
-        return {"question": question, "evidence": [], "answer": None,
-                "status": "NO_EVIDENCE", "detail": "no passage matched the question"}
-    started = time.monotonic()
-    # A question waits for the chunk in flight and then holds the model: extraction never
-    # interleaves its own generation with an interactive one on this host.
-    with ollama_lock(db, blocking=True):
-        raw = llm_chat([{"role": "system", "content": SYSTEM_PROMPT},
-                        {"role": "user", "content": build_prompt(db, question, evidence, seeds)}],
-                       url=url, model=model)
-    latency = round(time.monotonic() - started, 2)
+        return {"kind": "answer", "evidence": [], "seeds": seeds, "messages": None}
+    messages = [{"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": build_prompt(db, question, evidence, seeds)}]
+    return {"kind": "answer", "evidence": evidence, "seeds": seeds, "messages": messages}
+
+
+def finish_answer(question, prep, raw, usage, backend, model):
+    evidence, seeds = prep["evidence"], prep["seeds"]
     valid, invalid, checked, findings = validate_answer(raw, evidence,
                                                           query_terms(question))
     marked = mark_unsupported(mark_unverified(raw, invalid), findings)
     return {"question": question, "evidence": evidence, "answer": marked, "raw": raw,
             "status": "OK", "seeds": seeds, "valid_citations": valid,
             "invalid_citations": invalid, "checked_sentences": checked,
-            "claim_findings": findings, "latency_s": latency,
+            "claim_findings": findings, "latency_s": usage.get("latency_s"),
+            "backend": backend, "model": usage.get("model") or model, "usage": usage,
             "unsupported_sentences": sum(1 for f in findings if f["issues"])}
+
+
+def answer(db, question, budget=CONTEXT_DEFAULT, depth=2, url=LLM_URL, model=LLM_MODEL,
+           semantic=True, backend="local", approve=None, cloud_budget=None, prepared=None):
+    prep = prepared if prepared is not None else prepare_answer(db, question, budget, depth,
+                                                                semantic)
+    if not prep["evidence"]:
+        return {"question": question, "evidence": [], "answer": None,
+                "status": "NO_EVIDENCE", "detail": "no passage matched the question",
+                "backend": backend,
+                "model": LLM_CLOUD_MODEL if backend == "cloud" else model, "usage": {}}
+    started = time.monotonic()
+    # Local holds the generation lock; cloud transmits only after exact-payload approval.
+    raw, usage = synthesis_chat(db, prep["messages"], backend, None, approve, cloud_budget,
+                                url=url, model=model)
+    result = finish_answer(question, prep, raw, usage, backend, model)
+    result["latency_s"] = round(time.monotonic() - started, 2)
+    return result
 
 
 # ---------------------------------------------------------------- reasoning (KG-09)
@@ -5021,17 +5202,52 @@ def compose_reason(data, verification, calculations, plan, extra_missing=(), cov
     return "\n\n".join(parts)
 
 
+def prepare_reason(db, question, budget=REASON_TOTAL, depth=2,
+                   max_subquestions=REASON_SUBQUESTIONS, semantic=True, url=LLM_URL,
+                   model=LLM_MODEL):
+    """Everything reasoning does before synthesis: plan, retrieve, check, calculate.
+
+    The local plan call and retrieval run here. Returns the exact synthesis messages, so an
+    approval applies to that payload and an approved run needs no second planning pass.
+    """
+    started = time.monotonic()
+    if not complex_question(db, question):
+        prep = prepare_answer(db, question, min(budget, CONTEXT_DEFAULT), depth, semantic)
+        prep["kind"] = "fast"
+        prep["started"] = started
+        return prep
+    plan, calls, errors = plan_question(db, question, max_subquestions, url, model)
+    evidence, trace, refinements = reason_evidence(db, plan, budget, depth, semantic,
+                                                   question=question)
+    evidence, claims, quality_issues = quality_check(db, evidence)
+    calculations = auto_calculations(question)
+    messages = None
+    if evidence:
+        prompt = synthesis_prompt(plan, question, evidence, claims, calculations, trace)
+        messages = [{"role": "system", "content": SYNTH_SYSTEM},
+                    {"role": "user", "content": prompt}]
+    return {"kind": "pipeline", "started": started, "plan": plan, "calls": calls,
+            "plan_errors": errors, "evidence": evidence, "trace": trace,
+            "refinements": refinements, "claims": claims, "quality_issues": quality_issues,
+            "calculations": calculations, "messages": messages}
+
+
 def reason(db, question, budget=REASON_TOTAL, depth=2, max_subquestions=REASON_SUBQUESTIONS,
-           url=LLM_URL, model=LLM_MODEL, semantic=True):
+           url=LLM_URL, model=LLM_MODEL, semantic=True, backend="local", approve=None,
+           cloud_budget=None, prepared=None):
     """Bounded scientific reasoning: plan, retrieve, check, synthesise, verify.
 
     At most two model calls (plan, synthesis), one retrieval refinement, and the existing
     generation lock. A simple factual question takes the existing fast answer path unchanged.
     """
-    started = time.monotonic()
-    if not complex_question(db, question):
+    prep = prepared if prepared is not None else prepare_reason(
+        db, question, budget, depth, max_subquestions, semantic, url, model)
+    started = prep.get("started") if prepared is None else time.monotonic()
+    cloud_budget = cloud_budget if cloud_budget is not None else new_cloud_budget()
+    if prep["kind"] == "fast":
         result = answer(db, question, min(budget, CONTEXT_DEFAULT), depth, url, model,
-                        semantic=semantic)
+                        semantic=semantic, backend=backend, approve=approve,
+                        cloud_budget=cloud_budget, prepared=prep)
         # No validated citation means the fast path asserted nothing from the corpus: that is
         # insufficient evidence for reasoning, whatever the prose says.
         result.update({"mode": "reason", "route": "fast",
@@ -5043,22 +5259,28 @@ def reason(db, question, budget=REASON_TOTAL, depth=2, max_subquestions=REASON_S
                        "detail": result.get("detail") or
                        "the standard answer path found no citation that supports the question"})
         return result
-    plan, calls, errors = plan_question(db, question, max_subquestions, url, model)
-    evidence, trace, refinements = reason_evidence(db, plan, budget, depth, semantic,
-                                                   question=question)
-    evidence, claims, quality_issues = quality_check(db, evidence)
-    calculations = auto_calculations(question)
+    plan = prep["plan"]
+    evidence = prep["evidence"]
+    trace = prep["trace"]
+    refinements = prep["refinements"]
+    claims = prep["claims"]
+    quality_issues = prep["quality_issues"]
+    calculations = list(prep["calculations"])
+    calls = prep["calls"]
+    errors = prep["plan_errors"]
     data, synthesis_errors, model_calcs = None, [], []
+    usage = {"backend": backend, "model": model, "latency_s": None,
+             "prompt_tokens": None, "completion_tokens": None, "total_tokens": None,
+             "payload_sha256": None}
     if evidence:
         if time.monotonic() - started > REASON_DEADLINE:
             synthesis_errors.append("DEADLINE_EXCEEDED_BEFORE_SYNTHESIS")
         else:
-            prompt = synthesis_prompt(plan, question, evidence, claims, calculations, trace)
             try:
-                with ollama_lock(db, blocking=True):
-                    raw = llm_chat([{"role": "system", "content": SYNTH_SYSTEM},
-                                    {"role": "user", "content": prompt}],
-                                   url=url, model=model, num_predict=REASON_NUM_PREDICT)
+                raw, usage = synthesis_chat(
+                    db, prep["messages"], backend,
+                    REASON_NUM_PREDICT if backend == "local" else None,
+                    approve, cloud_budget, url=url, model=model)
                 calls += 1
                 data = json_object(raw)
                 if data is None:
@@ -5071,6 +5293,8 @@ def reason(db, question, budget=REASON_TOTAL, depth=2, max_subquestions=REASON_S
             except ExtractionError as exc:
                 calls += 1
                 synthesis_errors.append(f"SYNTHESIS_LLM_UNAVAILABLE:{exc}")
+            except ApprovalRequired:
+                raise
     model_calcs, calc_problems = model_calculations(data)
     calculation_issues = calc_problems
     calculations += model_calcs
@@ -5092,11 +5316,6 @@ def reason(db, question, budget=REASON_TOTAL, depth=2, max_subquestions=REASON_S
     absent = []
     for finding in verification["findings"]:
         absent += [i["term"] for i in finding["issues"] if i["check"] == "TERM_NOT_IN_EVIDENCE"]
-    # A method the answer itself names but the graph does not contain is reported as absent,
-    # even where the model did not attach it to a citation: a name outside the corpus cannot
-    # be supported by the corpus.
-    # The answer was already checked against the passages it cites, finding by finding; here
-    # only names no retrieved passage states at all are reported.
     absent += absent_terms(db, verification["answer"], evidence)
     if absent:
         extra_missing.append("Not in the retrieved evidence or the graph: "
@@ -5136,6 +5355,7 @@ def reason(db, question, budget=REASON_TOTAL, depth=2, max_subquestions=REASON_S
             "verification": verification, "quality_issues": quality_issues,
             "synthesis": data, "model_calls": calls, "plan_errors": errors,
             "synthesis_errors": synthesis_errors,
+            "backend": backend, "model": usage.get("model") or model, "usage": usage,
             "latency_s": round(time.monotonic() - started, 2),
             "limitations": limitations,
             "subquestions": [t["question"] for t in trace]}
@@ -5383,18 +5603,23 @@ def _gap_evidence_required(text, runtime_need):
 
 
 def synthesize_with_evidence(db, question, evidence, plan, semantic=True,
-                             url=LLM_URL, model=LLM_MODEL):
+                             url=LLM_URL, model=LLM_MODEL, backend="local", approve=None,
+                             cloud_budget=None):
     """One bounded synthesis over the recovered evidence; returns a reason-like result."""
     evidence, claims, quality_issues = quality_check(db, evidence)
     calculations = auto_calculations(question)
     data, synthesis_errors = None, []
+    usage = {"backend": backend, "model": model, "latency_s": None,
+             "prompt_tokens": None, "completion_tokens": None, "total_tokens": None,
+             "payload_sha256": None}
     if evidence:
+        cloud_budget = cloud_budget if cloud_budget is not None else new_cloud_budget()
         prompt = synthesis_prompt(plan, question, evidence, claims, calculations, [])
         try:
-            with ollama_lock(db, blocking=True):
-                raw = llm_chat([{"role": "system", "content": SYNTH_SYSTEM},
-                                {"role": "user", "content": prompt}],
-                               url=url, model=model)
+            raw, usage = synthesis_chat(
+                db, [{"role": "system", "content": SYNTH_SYSTEM},
+                     {"role": "user", "content": prompt}],
+                backend, None, approve, cloud_budget, url=url, model=model)
             data = json_object(raw)
             if data is None:
                 salvaged = salvage_json(raw)
@@ -5403,6 +5628,8 @@ def synthesize_with_evidence(db, question, evidence, plan, semantic=True,
                                         if salvaged else "SYNTHESIS_NOT_JSON")
         except ExtractionError as exc:
             synthesis_errors.append(f"SYNTHESIS_LLM_UNAVAILABLE:{exc}")
+        except ApprovalRequired:
+            raise
     verification = verify_reasoning(db, data or {}, evidence, claims, calculations, plan,
                                     synthesis_text(data or {}), question_terms=query_terms(question))
     coverage = coverage_note(db, evidence)
@@ -5422,6 +5649,7 @@ def synthesize_with_evidence(db, question, evidence, plan, semantic=True,
             "quality_issues": quality_issues, "synthesis": data,
             "model_calls": 1 if evidence else 0,
             "plan_errors": [], "synthesis_errors": synthesis_errors,
+            "backend": backend, "model": usage.get("model") or model, "usage": usage,
             "latency_s": 0.0, "limitations": [],
             "subquestions": []}
 
@@ -5507,7 +5735,9 @@ def acquire_gap_candidates(db, queries, limit=SOLVE_ACQUIRE, now=None):
 def solve(db, question, max_iterations=SOLVE_ITERATIONS, max_gaps=SOLVE_GAPS,
           max_acquire=SOLVE_ACQUIRE, max_model_calls=SOLVE_MODEL_CALLS,
           deadline=SOLVE_DEADLINE, url=LLM_URL, model=LLM_MODEL, semantic=True,
-          acquire_ids=()):
+          acquire_ids=(), backend="local", approve=None, cloud_budget=None,
+
+          prepared=None):
     """Bounded gap-driven loop: reason -> gaps -> search graph -> refine -> literature.
 
     Stops on any budget, when the same gaps recur without new evidence, or when no candidate
@@ -5517,10 +5747,12 @@ def solve(db, question, max_iterations=SOLVE_ITERATIONS, max_gaps=SOLVE_GAPS,
     """
     started = time.monotonic()
     preview = not bool(acquire_ids)
+    cloud_budget = cloud_budget if cloud_budget is not None else new_cloud_budget()
     already_acquired = set()
     calls = 0
     iterations, stop_reason = [], "budget"
-    before = reason(db, question, url=url, model=model, semantic=semantic)
+    before = reason(db, question, url=url, model=model, semantic=semantic, backend=backend,
+                    approve=approve, cloud_budget=cloud_budget, prepared=prepared)
     calls += before.get("model_calls", 0)
     initial = _solve_snapshot(before)
     history_keys = set()
@@ -5537,7 +5769,9 @@ def solve(db, question, max_iterations=SOLVE_ITERATIONS, max_gaps=SOLVE_GAPS,
     if recovered and calls < max_model_calls:
         evidence = _compose_evidence(before.get("evidence", []), recovered, max_gaps)
         revised = synthesize_with_evidence(db, question, evidence, before.get("plan") or {},
-                                            url=url, model=model, semantic=semantic)
+                                            url=url, model=model, semantic=semantic,
+                                            backend=backend, approve=approve,
+                                            cloud_budget=cloud_budget)
         calls += revised.get("model_calls", 0)
     # The first loop pass re-runs the graph search only for gaps the initial search left
     # unresolved; already-addressed gaps stay addressed and their evidence stays recovered.
@@ -5573,7 +5807,9 @@ def solve(db, question, max_iterations=SOLVE_ITERATIONS, max_gaps=SOLVE_GAPS,
         if fresh and calls < max_model_calls:
             evidence = _compose_evidence(before.get("evidence", []), recovered, max_gaps)
             revised = synthesize_with_evidence(db, question, evidence, before.get("plan") or {},
-                                                url=url, model=model, semantic=semantic)
+                                                url=url, model=model, semantic=semantic,
+                                                backend=backend, approve=approve,
+                                                cloud_budget=cloud_budget)
             calls += revised.get("model_calls", 0)
         discover_targets = [g for g in all_gaps
                             if g["resolution_status"] != "addressed"
@@ -5625,7 +5861,7 @@ def solve(db, question, max_iterations=SOLVE_ITERATIONS, max_gaps=SOLVE_GAPS,
                 if any(a.get("state") == "integrated" for a in new_results):
                     revised, calls = _integrate_and_rerun(
                         db, question, revised, url, model, semantic, calls,
-                        max_model_calls, started, deadline)
+                        max_model_calls, started, deadline, backend, approve, cloud_budget)
                     gaps_now = identify_gaps(db, question, revised, max_gaps, search=True,
                                              semantic=semantic)
                     all_gaps = gaps_now
@@ -5662,6 +5898,8 @@ def solve(db, question, max_iterations=SOLVE_ITERATIONS, max_gaps=SOLVE_GAPS,
             "queries": queries, "acquisitions": acquisitions,
             "remaining_limitations": _solve_remaining(all_gaps, final_result),
             "acquire_ids": list(acquire_ids), "preview": preview,
+            "backend": backend, "model": final_result.get("model") or model,
+            "usage": final_result.get("usage") or {},
             "config": config_report()}
 
 
@@ -5688,12 +5926,14 @@ def _compose_evidence(existing, recovered, max_gaps):
 
 
 def _integrate_and_rerun(db, question, revised, url, model, semantic, calls,
-                         max_model_calls, started, deadline):
+                         max_model_calls, started, deadline, backend="local", approve=None,
+                         cloud_budget=None):
     """Re-run the existing reason() once after a bounded acquisition, if budget allows."""
     if calls >= max_model_calls or time.monotonic() - started > deadline:
         return revised, calls
     try:
-        rerun = reason(db, question, url=url, model=model, semantic=semantic)
+        rerun = reason(db, question, url=url, model=model, semantic=semantic, backend=backend,
+                       approve=approve, cloud_budget=cloud_budget)
         calls += rerun.get("model_calls", 0)
         return rerun, calls
     except ExtractionError as exc:
@@ -5706,6 +5946,8 @@ def _integrate_and_rerun(db, question, revised, url, model, semantic, calls,
 def _solve_snapshot(result):
     return {"status": result.get("status"), "answer": result.get("answer"),
             "model_calls": result.get("model_calls"),
+            "backend": result.get("backend"), "model": result.get("model"),
+            "usage": result.get("usage"),
             "evidence": [{"citation": ev.cite(), "paper_id": ev.paper_id, "start": ev.start,
                           "end": ev.end, "source": ev.source, "via": ev.via,
                           "text": clean_text(ev.body, 300)} for ev in result.get("evidence", [])],
@@ -5742,6 +5984,7 @@ def show_solve(record, evidence_limit=4):
           f"acquired={limits['acquired_publications']} model_calls={limits['model_calls']}")
     print(f"stop: {record['stop_reason']} · model calls: {record['model_calls']} · "
           f"latency: {record['latency_s']} s")
+    print(usage_line(record))
     print(f"initial status: {record['initial']['status']} · "
           f"final status: {record['final']['status']}")
     for gap in record["gaps"]:
@@ -5769,10 +6012,27 @@ def show_solve(record, evidence_limit=4):
         print(f"limitation: {limitation}")
 
 
+def usage_line(result):
+    usage = result.get("usage") or {}
+    parts = [f"backend: {result.get('backend', 'local')}",
+             f"model: {result.get('model') or usage.get('model') or 'unknown'}"]
+    if usage.get("latency_s") is not None:
+        parts.append(f"model latency: {usage['latency_s']} s")
+    if usage.get("total_tokens") is not None:
+        parts.append(f"tokens: {usage.get('prompt_tokens')} prompt + "
+                     f"{usage.get('completion_tokens')} completion = {usage['total_tokens']}")
+    if usage.get("call_number"):
+        parts.append(f"cloud calls: {usage['call_number']}/{usage.get('max_calls')}")
+    if usage.get("cached"):
+        parts.append("replayed from approved in-process cache")
+    return " · ".join(parts)
+
+
 def show_reason(result, evidence_limit=4):
     print(f"Q: {result['question']}")
     print(f"route: {result['route']} · status: {result['status']} · "
           f"model calls: {result['model_calls']} · latency: {result['latency_s']} s")
+    print(usage_line(result))
     if result["plan"]:
         plan = result["plan"]
         print(f"plan [{plan['source']}]: {plan['objective']}")
@@ -5811,6 +6071,7 @@ def show_answer(result, evidence_limit=6):
     if result["status"] != "OK":
         print(f"no answer: {result['detail']}")
         return
+    print(usage_line(result))
     if result.get("seeds"):
         print("graph seeds: " + "; ".join(result["seeds"]))
     print(f"\n{result['answer'].strip()}\n")
@@ -5822,6 +6083,112 @@ def show_answer(result, evidence_limit=6):
     for ev in result["evidence"][:evidence_limit]:
         body = re.sub(r"\s+", " ", ev.body).strip()
         print(f"  {ev.cite()} {ev.source:8s} {ev.origin:5s} {body[:110]}")
+
+
+def cloud_payload_display(question, info):
+    """Operator-facing cloud disclosure: what would be sent, to where, and its identity.
+
+    The payload is the exact request body minus the Authorization header (never shown).
+    """
+    return {"approval_required": True,
+            "question": question,
+            "endpoint": info["endpoint"],
+            "model": info["model"],
+            "payload_sha256": info["payload_sha256"],
+            "payload_bytes": info["payload_bytes"],
+            "call_number": info["call_number"],
+            "max_calls": info["max_calls"],
+            "payload": info["payload"],
+            "how_to_approve": "append --approve-payload " + info["payload_sha256"]
+                              + " to this same invocation in an interactive shell, or approve "
+                                "the shown payload in the web interface"}
+
+
+_CLI_APPROVED = {}
+
+
+def mark_cli_approved(question, info):
+    """Remember that the operator approved this exact payload in this invocation."""
+    _CLI_APPROVED[question] = info["payload_sha256"]
+
+
+def cli_approver(hashes, interactive, question=""):
+    """Approve a cloud payload by exact hash, or interactively after printing it.
+
+    A hash approves that exact payload; it never authorises a different one. In a terminal
+    with no hash, the exact payload is printed and the operator must type `yes`. On later
+    calls in the same process an already-approved exact payload is recognised by its hash;
+    a changed payload is printed and asked about again.
+    """
+    wanted = {h.strip().lower() for h in hashes or () if h and h.strip()}
+
+    def ask(info):
+        digest = info["payload_sha256"].lower()
+        if digest in wanted or _CLI_APPROVED.get(question) == digest:
+            return True
+        if not interactive:
+            return False
+        print(json.dumps(cloud_payload_display(question, info), indent=2), file=sys.stderr)
+        try:
+            answer = input("Type yes to transmit exactly this payload to the cloud: ") \
+                .strip().lower()
+        except EOFError:
+            return False
+        if answer == "yes":
+            mark_cli_approved(question, info)
+            return True
+        return False
+
+    return ask
+
+
+def run_cli_reason(args, db):
+    """Run a CLI reasoning command with preflight approval of its first cloud payload."""
+    interactive = sys.stdin.isatty()
+    approve = cli_approver(args.approve_payload, interactive, args.question)
+    if args.backend == "cloud" and args.cmd in ("reason", "solve"):
+        if not LLM_CLOUD_API_KEY:
+            raise ExtractionError("CLOUD_API_KEY_MISSING:set KG_CLOUD_LLM_API_KEY")
+        prep = prepare_reason(db, args.question,
+                              getattr(args, "budget", REASON_TOTAL),
+                              getattr(args, "depth", 2),
+                              getattr(args, "subquestions", REASON_SUBQUESTIONS),
+                              semantic=not args.no_semantic, url=args.url, model=args.model)
+        if prep.get("messages"):
+            info = cloud_payload_info(prep["messages"])
+            if not approve(info):
+                print(json.dumps(cloud_payload_display(args.question, info), indent=2))
+                return 3
+            mark_cli_approved(args.question, info)
+            prepared = prep
+        else:
+            prepared = prep
+    else:
+        prepared = None
+    if args.cmd == "reason":
+        result = reason(db, args.question, args.budget, args.depth, args.subquestions,
+                        args.url, args.model, semantic=not args.no_semantic,
+                        backend=args.backend, approve=approve, prepared=prepared)
+        show_reason(result)
+        return 1 if result["status"] == "INSUFFICIENT" else 0
+    record = solve(db, args.question, args.iterations, args.gaps, args.acquire,
+                   args.model_calls, args.deadline, args.url, args.model,
+                   semantic=not args.no_semantic, acquire_ids=tuple(args.acquire_ids),
+                   backend=args.backend, approve=approve, prepared=prepared)
+    if args.json:
+        print(json.dumps(record, ensure_ascii=False, indent=2))
+    else:
+        show_solve(record)
+    return 0
+
+
+def add_backend_args(parser):
+    parser.add_argument("--backend", choices=("local", "cloud"), default=REASON_BACKEND,
+                        help=f"reasoning synthesis backend (default {REASON_BACKEND}); "
+                             "cloud transmits the shown payload only after approval")
+    parser.add_argument("--approve-payload", action="append", default=[], dest="approve_payload",
+                        metavar="SHA256",
+                        help="approve the exact cloud payload printed by a previous run")
 
 
 def main(argv=None):
@@ -5880,6 +6247,7 @@ def main(argv=None):
                    help="explicitly authorise acquisition of one discovered arXiv id")
     p.add_argument("--now", default=None, help="timestamp recorded for acquired papers")
     p.add_argument("--json", action="store_true", help="print JSON instead of prose")
+    add_backend_args(p)
     p = sub.add_parser("reason", help="bounded scientific reasoning: plan, retrieve, verify")
     p.add_argument("question")
     p.add_argument("--budget", type=int, default=REASON_TOTAL,
@@ -5891,6 +6259,7 @@ def main(argv=None):
     p.add_argument("--model", default=LLM_MODEL, help=f"local model (default {LLM_MODEL})")
     p.add_argument("--no-semantic", action="store_true",
                    help="lexical and graph evidence only, as before KG-08")
+    add_backend_args(p)
     p = sub.add_parser("search-text", help="full-text search over canonical passages")
     p.add_argument("text")
     p.add_argument("--limit", type=int, default=10)
@@ -6165,29 +6534,15 @@ def main(argv=None):
                 "SELECT validation, validation_detail, count(*) FROM relations"
                 " GROUP BY 1, 2 ORDER BY 3 DESC"):
             print(f"{verdict:10s} {detail:32s} {n}")
-    elif args.cmd == "solve":
+    elif args.cmd in ("solve", "reason"):
         try:
-            record = solve(db, args.question, args.iterations, args.gaps, args.acquire,
-                           args.model_calls, args.deadline, args.url, args.model,
-                           semantic=not args.no_semantic, acquire_ids=tuple(args.acquire_ids))
+            return run_cli_reason(args, db)
+        except ApprovalRequired as exc:
+            print(json.dumps(cloud_payload_display(args.question, exc.info), indent=2))
+            return 3
         except ExtractionError as exc:
             print(f"LLM_FAILED: {exc}", file=sys.stderr)
             return 2
-        if args.json:
-            print(json.dumps(record, ensure_ascii=False, indent=2))
-        else:
-            show_solve(record)
-        return 0
-    elif args.cmd == "reason":
-        try:
-            result = reason(db, args.question, args.budget, args.depth, args.subquestions,
-                            args.url, args.model, semantic=not args.no_semantic)
-        except ExtractionError as exc:
-            print(f"LLM_FAILED: {exc}", file=sys.stderr)
-            return 2
-        show_reason(result)
-        if result["status"] == "INSUFFICIENT":
-            return 1
     elif args.cmd == "search-text":
         rows, strict = fts_match(db, query_terms(args.text), args.limit)
         if rows and not strict:

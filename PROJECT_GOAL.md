@@ -309,7 +309,9 @@ accuracy. The production graph was not modified to produce them.
 
 Existing experimental artifacts, authorisation records and safety boundaries are not
 modified. No new NER training, no fine-tuning, no annotation campaign, no holdout
-evaluation, no X003/X004 access, no cloud requests, no governance changes.
+evaluation, no X003/X004 access, and no automatic cloud requests or disclosure; optional cloud
+reasoning (KG-14) transmits only an explicitly approved synthesis payload, and no governance
+changes.
 
 ## Release packaging (v0.1.0)
 
@@ -359,3 +361,24 @@ including the limits of the local 4B model synthesis, are in `KG_12_IMPLEMENTATI
 
 The untracked `KG_11A_PRACTICAL_REASONING_REPORT.md` was reviewed and not committed: it
 contains a private host address and local absolute paths.
+
+
+## KG-14 — optional cloud reasoning (implemented, acceptance executed on a copy)
+
+The existing `llm_chat` seam now supports an optional Ollama Cloud synthesis backend for
+Reasoning and Solve while local inference remains the default and never falls back to cloud.
+Retrieval, GLiNER2, embeddings, claim extraction and graph storage are unchanged.
+
+- **Exact-payload approval.** `prepare_answer`/`prepare_reason` run local retrieval and build
+  the exact synthesis messages; `synthesis_chat` sends a cloud payload only when its SHA-256 is
+  approved (UI form or CLI `--approve-payload` / interactive confirmation). A different payload
+  needs its own approval; an identical already-transmitted payload is replayed in-process.
+- **Controls.** `KG_REASON_BACKEND`, `KG_CLOUD_LLM_URL`, `KG_CLOUD_LLM_MODEL`,
+  `KG_CLOUD_LLM_API_KEY`, `KG_CLOUD_LLM_TIMEOUT`, `KG_CLOUD_LLM_MAX_CALLS`,
+  `KG_CLOUD_LLM_MAX_TOKENS`; no credential in source/logs, no full document or database upload,
+  call/token/time bounds, provider errors leave the graph unchanged.
+- **Operator surface.** UI backend selector (Local/Cloud) with payload disclosure and approval
+  for Reasoning and Solve; results display backend, model, latency and token usage.
+  `KG_14_CLOUD_REASONING_REPORT.md` records the executed acceptance on a production-graph copy
+  (both modes, Q1 RTX 3050 and Q2 KTO/DPO, citation validation, cancellation/error paths,
+  production graph hash unchanged).

@@ -198,6 +198,47 @@ labelled `COMPUTED`, never mixed with published numbers. Bounds: ≤4 subquestio
 
 Verification can disprove an attribution. It cannot prove entailment, and the interface says so.
 
+## Optional Cloud Reasoning (KG-14)
+
+Local inference remains the default and never falls back to cloud. Reasoning and Solve can
+optionally use an Ollama Cloud synthesis backend over the existing `llm_chat` seam; GLiNER2,
+embeddings, retrieval, claim extraction and graph storage are unchanged.
+
+- **Exact-payload approval.** Cloud synthesis first runs the same local retrieval and builds the
+  exact request body (question, prompt and retrieved passages). The interface shows that payload,
+  endpoint, model and SHA-256 and transmits nothing until you approve that payload. Each later
+  cloud call (for example a Solve refinement) is a different payload and needs its own approval.
+  The CLI prints the payload and exits with code `3`; re-run with
+  `--approve-payload <sha256>` to approve it. An identical approved payload is replayed from the
+  in-process cache rather than uploaded twice.
+- **Bounds and privacy.** Only the approved synthesis payload is transmitted: no full document,
+  database, or credential. The API key is sent only as an `Authorization` header, is never
+  printed or logged, and lives in the git-ignored `kg.local.env` or the environment. Cloud calls
+  are bounded by call count, completion tokens (`num_predict`) and per-call timeout.
+- **Provider errors.** An HTTP error, timeout or missing credential reports the failure; the
+  graph, stored claims and evidence are unchanged.
+- **Displayed metadata.** Results show the backend, model, model latency and provider token
+  usage when available.
+
+```bash
+# show the exact payload and hash without sending it (exits 3)
+python3 kg.py reason --backend cloud "Develop a strategy for a 4B model on a 6 GB GPU"
+
+# in an interactive terminal, the same command prints the payload and asks for `yes`
+# to approve it. Non-interactively, pass the exact hash of the payload you reviewed:
+python3 kg.py reason --backend cloud --approve-payload <sha256> "..."
+
+# or show and approve in the same interactive invocation for Solve
+python3 kg.py solve --backend cloud "Develop a strategy for a 4B model on a 6 GB GPU"
+```
+
+A hash approves only the exact payload it hashes. If local planning produces a different payload
+(for example because a new plan was generated), the command refuses, prints the new payload, and
+requires its approval; nothing is sent.
+
+The UI selector is **Reasoning backend: Local / Cloud** on the Ask form (applies to Reasoning
+and Solve modes). Local mode works with no cloud credentials configured.
+
 ## Installation and Requirements
 
 Standard library Python (3.11+), plus the PDF toolchain and two local model runtimes:
@@ -241,6 +282,13 @@ cp kg.local.env.example kg.local.env     # git-ignored
 | `KG_EMBED_THREADS` | CPU threads for the embedder | `2` |
 | `KG_DATA_DIR` | Stored PDFs and canonical texts | repository root |
 | `KG_LLM_TIMEOUT` | Per-call model timeout, seconds | `180` |
+| `KG_REASON_BACKEND` | Default reasoning backend: `local` or `cloud` | `local` |
+| `KG_CLOUD_LLM_URL` | Ollama Cloud chat endpoint | `https://ollama.com/api/chat` |
+| `KG_CLOUD_LLM_MODEL` | Cloud synthesis model | `deepseek-v4.1-flash:1214` |
+| `KG_CLOUD_LLM_API_KEY` | Cloud credential (env or git-ignored file only; never logged) | empty |
+| `KG_CLOUD_LLM_TIMEOUT` | Per-call cloud timeout, seconds | `180` |
+| `KG_CLOUD_LLM_MAX_CALLS` | Cloud call bound per reasoning run | `4` |
+| `KG_CLOUD_LLM_MAX_TOKENS` | Completion token bound per cloud call | `4096` |
 
 Precedence: **CLI flag > environment > `kg.local.env` > built-in default**. The file is read at
 import; the environment is never overwritten by it. `KG_CONFIG_FILE` points at a different file.
@@ -317,11 +365,13 @@ graph unchanged.
 
 ## Current Implementation Status
 
-Implemented and tested: KG-01 through KG-12 (graph, ingestion, retrieval, interface, claims,
+Implemented and tested: KG-01 through KG-14 (graph, ingestion, retrieval, interface, claims,
 continuous processing, semantic retrieval, reasoning, local extractor, arXiv acquisition,
-gap-driven bounded solving, interactive knowledge expansion in the web interface).
+gap-driven bounded solving, interactive knowledge expansion in the web interface, optional
+cloud reasoning with exact-payload approval).
 Per-milestone acceptance reports are in `KG_0*_REPORT.md`, `KG_10_*.md`,
-`KG_11_IMPLEMENTATION_REPORT.md` and `KG_12_IMPLEMENTATION_REPORT.md`.
+`KG_11_IMPLEMENTATION_REPORT.md`, `KG_12_IMPLEMENTATION_REPORT.md`,
+`KG_13_MODEL_COMPARISON_REPORT.md` and `KG_14_CLOUD_REASONING_REPORT.md`.
 
 Production knowledge base, measured read-only on 2026-12-15:
 
@@ -418,6 +468,10 @@ The gate is `kg.corpus_available()`, so nothing is skipped silently once the fil
 - **The local model endpoint is not always reachable.** Solve mode shows the retrieval evidence,
   gaps and recommendations even when the model is unavailable, and marks the synthesis as
   unavailable instead of fabricating an answer.
+- **Cloud reasoning is opt-in and per payload.** Sending retrieved passages to Ollama Cloud
+  requires explicit approval of the exact payload in the interface (or its hash on the CLI);
+  local is the default and there is no automatic fallback. Cloud latency, token usage and
+  answer quality vary by model, and deterministic verification is unchanged.
 - **Embedding index after the reading-view fix.** New chunks embed the two-column reading view;
   `semantic_evidence` accepts both the new view hash and the legacy raw-span hash so existing
   rows remain citable until re-indexed. Re-indexing a copy changes `content_sha256` for
