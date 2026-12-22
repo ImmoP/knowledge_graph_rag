@@ -1,54 +1,62 @@
-# knowledge_graph_rag — Graph vs Vector Retrieval over Scientific Literature
+# knowledge_graph_rag — Incremental Knowledge Graph and Hybrid Retrieval for Scientific Literature
 
-A local, evidence-first system that turns scientific publications into a persistent knowledge
-graph and answers questions over it with citations that resolve to exact characters in the
-source paper. It also carries the benchmark that motivated it: whether graph retrieval beats
-vector retrieval on questions that need several hops across related entities.
+A local system that ingests scientific publications into a persistent knowledge graph and
+answers questions with evidence-grounded reasoning and citations that resolve to exact
+character offsets in the source paper. It also includes the benchmark that motivated its
+design: whether graph retrieval outperforms vector retrieval on questions requiring several
+hops across related entities.
 
-Two layers live here, and they address opposite ends of one question:
+The repository has two layers:
 
 | Layer | Where | What it does |
 |---|---|---|
 | **Product** | `kg.py`, `ui.py` | Ingests a PDF, extracts entities, relations and claims with exact offsets, answers questions with validated citations |
 | **Corpus + benchmark** | `src/`, `ontology.yaml`, `gold_set/`, `eval/` | Builds the citation corpus, defines the ontology, extracts over it and measures graph retrieval against vector retrieval |
 
-The product is standard library plus two local model runtimes. The benchmark layer is the
-research programme that produced the corpus, the ontology and the gold set. Each is documented
-where it lives; this file leads with the product because it is what runs.
+The product uses the standard library plus two local model runtimes. The benchmark layer is the
+research project that produced the corpus, the ontology and the gold set. Each layer is
+documented where it lives; this file focuses on the product, since that is the shipped
+application.
 
-Papers arrive one at a time. Each is integrated incrementally, linked to what the graph already
-holds, and made searchable immediately. Adding knowledge never retrains or replaces the language
-model: the model is a reader over a growing store, not the store itself.
+Each paper is integrated incrementally, linked to what the graph already holds, and made
+searchable immediately. Adding knowledge never retrains or replaces the language model; the
+model only reads the growing store.
 
 ## Overview
 
-Three capabilities share one SQLite file and one code path:
+The engine provides three capabilities over one SQLite database and one code path:
 
-- **Ingestion** — an arbitrary PDF becomes canonical text, entity mentions with exact character
-  offsets, cue-grounded relations, structured claims and a full-text index, in one transaction.
-- **Retrieval** — hybrid: entity-graph traversal, FTS5 over the canonical text, and an optional
-  semantic (embedding) ranking, fused under a character budget.
-- **Reasoning** — a bounded pipeline that decomposes a question, retrieves evidence per part,
-  computes where arithmetic is warranted, and verifies every citation it produced.
+- **Ingestion:** an arbitrary PDF becomes canonical text, entity mentions with exact character
+  offsets, cue-grounded relations, structured claims and a full-text index in one transaction.
+- **Retrieval:** hybrid entity-graph traversal, FTS5 over canonical text and optional semantic
+  (embedding) ranking, fused under a character budget.
+- **Reasoning:** a bounded pipeline that decomposes a question, retrieves evidence per part,
+  computes arithmetic where warranted and verifies every citation it produces.
+
+PDF ingestion and claim extraction are separate stages. `ingest-pdf` writes canonical text,
+entity mentions, relations and the full-text index in one transaction and queues a `claim_runs`
+row as `PENDING`; the background worker later extracts structured claims chunk by chunk. The
+paper is searchable and answerable before claims exist.
 
 Everything extracted is labelled `UNVERIFIED_EXTRACTED`. A validated citation proves the quoted
 characters exist in the cited paper; it does not prove the paper supports the sentence.
 
 ## Motivation and Project Objective
 
-Reading a field means holding hundreds of claims in mind at once, with their baselines,
-conditions and the paper each came from. A language model alone cannot: its knowledge is frozen
-at training time, its attributions drift, and it cannot show where a sentence came from.
+Reading a field means tracking hundreds of claims, their baselines and conditions, and the paper
+each came from. A standalone language model cannot keep up with new literature: its knowledge is
+fixed at training time, its attributions can drift, and it cannot reliably show where a sentence
+came from.
 
-The objective is a knowledge base that grows by ordinary use and stays auditable:
+The goal is an auditable knowledge base that grows through normal use:
 
 - every assertion carries its paper and the exact character span that states it;
 - adding a paper costs one ingestion, not a training run;
 - retrieval and reasoning are bounded, inspectable steps, not an opaque prompt;
 - contradiction is representable: two papers disagreeing are two rows, not an overwrite.
 
-The primary success criterion is working practice — the operator can integrate a new paper and
-then retrieve, combine and reason over the accumulated knowledge with traceable evidence.
+The system is built for working practice: you can integrate a new paper and then retrieve,
+combine and reason over accumulated knowledge with traceable evidence.
 
 ## Core Capabilities
 
@@ -59,7 +67,7 @@ then retrieve, combine and reason over the accumulated knowledge with traceable 
 | Entity resolution | Whitespace/case/punctuation normalisation only; never merges across types |
 | Relation extraction | Explicit cue phrases between two mentions in one sentence; never co-occurrence |
 | Structured claims | Subject/predicate/role/value/baseline with a verbatim evidence span, validated |
-| Incremental enrichment | A background worker drains a durable per-chunk queue |
+| Incremental enrichment | A separate background stage extracts claims from a durable per-chunk queue |
 | Hybrid retrieval | Graph + FTS5 + optional embeddings, fused and budgeted |
 | Grounded answers | Citation validation plus deterministic number/subject checks |
 | Scientific reasoning | Decomposition, per-part evidence, arithmetic, finding labels, verification |
@@ -70,8 +78,8 @@ then retrieve, combine and reason over the accumulated knowledge with traceable 
 
 The benchmark layer lives in `src/` and is unchanged by the product work. It answers the
 original question: does graph retrieval outperform vector retrieval when the question requires
-several jumps across related entities? Answering it required a corpus that genuinely has those
-paths, so that work came first.
+several jumps across related entities? Answering it required a corpus containing those citation
+paths, so corpus construction came first.
 
 The corpus is 182 works on retrieval-augmented generation, selected from 1,598 OpenAlex
 candidates by k-core of the internal citation graph: **16.1% internal citation density**, median
@@ -79,9 +87,9 @@ candidates by k-core of the internal citation graph: **16.1% internal citation d
 metadata, then arXiv or ACL Anthology sources. Two identities of the same paper are merged and
 the higher-citation record is kept.
 
-That layer requires Neo4j and pgvector (`docker-compose.yml`, `scripts/infra_up.sh`) and its
-dependencies are in `requirements.txt`. Its full narrative — the corpus construction, the four
-data-quality failures and their fixes, the cost model and the reproduction commands — is in
+That layer requires Neo4j and pgvector (`docker-compose.yml`, `scripts/infra_up.sh`); its
+dependencies are in `requirements.txt`. The full account, covering corpus construction, the
+four data-quality failures and their fixes, the cost model and reproduction commands, is in
 [`README_CORPUS.md`](README_CORPUS.md), kept verbatim from the benchmark work.
 
 The two layers share one ontology. `ontology.yaml` defines the same four extracted entity types
@@ -107,7 +115,10 @@ flowchart LR
   S --> A[Answer + validated<br/>citations]
 ```
 
-One process family, no services to operate beyond the two local model endpoints:
+The application runs as one process family. Two local model runtimes are required: GLiNER2
+(`gliner_server.py`) and an Ollama `/api/chat` server. External services are optional and used
+only by the features that call them: the arXiv API for literature discovery and Ollama Cloud
+for approved cloud reasoning. Embeddings run in a local child process (`embed.py`).
 
 | File | Responsibility |
 |---|---|
@@ -123,7 +134,7 @@ specifications in [`docs/specs/`](docs/specs/), led by
 
 ## Scientific Knowledge Representation
 
-The graph is relational, content-addressed, and every row is traceable to characters:
+The graph is relational and content-addressed; every row traces to source characters:
 
 - `papers` — identity (`ARXIV:<id>` or `PDF:<sha prefix>`), canonical text path and hash, PDF
   hash, extraction label, JSON `provenance` (engine, pages, chunk policy, endpoint, model).
@@ -143,11 +154,11 @@ The graph is relational, content-addressed, and every row is traceable to charac
 - `claim_runs` — the durable extraction queue: state, model, finished chunk indices, counters.
 
 Canonical texts and PDFs live beside the graph (`KG_DATA_DIR`), not inside it, because claim
-offsets address them. Losing them loses the evidence.
+offsets reference them. If they are lost, the offsets no longer resolve.
 
 ## Automatic Literature Acquisition
 
-A paper can arrive without the operator downloading anything:
+Papers can be discovered and integrated without manual download:
 
 ```bash
 python3 kg.py discover "KV-cache quantization for inference" --limit 20
@@ -155,11 +166,11 @@ python3 kg.py select-publication 2309.06180
 python3 kg.py acquire --limit 1
 ```
 
-Discovery is arXiv only, paced at the API's ≥3 s, bounded in results and batch size. Ranking
-combines abstract cosine (the existing embedder) with lexical overlap; the score orders reading
-and is stated in the interface to be nothing more than that. A licence gate reads the abs page:
+Discovery uses arXiv only, paced at the API's ≥3 s minimum interval, with bounded results and
+batch size. Ranking combines abstract cosine from the existing embedder with lexical overlap.
+Scores order reading; they are not a quality measure. A licence gate reads the abs page:
 CC BY / BY-SA / BY-NC / CC0 integrate; no-derivatives terms, arXiv's non-exclusive distribution
-licence and unstated terms are refused unless the operator explicitly overrides. Duplicates are
+licence and unstated terms are refused unless explicitly overridden. Duplicates are
 detected by arXiv id and by the arXiv stamp inside canonical text, so a paper previously
 uploaded as a PDF is recognised. Everything after the download is the existing ingestion path.
 
@@ -174,12 +185,12 @@ passage found twice costs the budget once:
 4. **Semantic** — cosine over sentence and claim embeddings, fused with FTS5 by reciprocal rank.
 
 Results are cut to a character budget (6000 by default). Every passage records `via`
-(`graph`/`text`/`semantic`/`combined`). Embeddings are optional: without them the ranking is
-exactly what it was before they existed.
+(`graph`/`text`/`semantic`/`combined`). Embeddings are optional; without them, ranking is
+unchanged from the graph and lexical baseline.
 
 ## Evidence-Grounded Scientific Reasoning
 
-`kg.py reason` is a pipeline, not a longer prompt:
+`kg.py reason` runs a bounded sequence of steps:
 
 1. **Plan** — one bounded call returns objective, constraints, variables and ≤4 subquestions; a
    malformed plan falls back to the question's own conjunctions and says so.
@@ -198,16 +209,16 @@ labelled `COMPUTED`, never mixed with published numbers. Bounds: ≤4 subquestio
 
 Verification can disprove an attribution. It cannot prove entailment, and the interface says so.
 
-## Optional Cloud Reasoning (KG-14)
+## Optional Cloud Reasoning
 
 Local inference remains the default and never falls back to cloud. Reasoning and Solve can
 optionally use an Ollama Cloud synthesis backend over the existing `llm_chat` seam; GLiNER2,
 embeddings, retrieval, claim extraction and graph storage are unchanged.
 
-- **Exact-payload approval.** Cloud synthesis first runs the same local retrieval and builds the
-  exact request body (question, prompt and retrieved passages). The interface shows that payload,
-  endpoint, model and SHA-256 and transmits nothing until you approve that payload. Each later
-  cloud call (for example a Solve refinement) is a different payload and needs its own approval.
+- **Exact-payload approval.** Cloud synthesis first runs local retrieval and builds the exact
+  request body (question, prompt and retrieved passages). The interface shows the payload,
+  endpoint, model and SHA-256 and transmits nothing until you approve it. Each later cloud call,
+  such as a Solve refinement, is a different payload and needs its own approval.
   The CLI prints the payload and exits with code `3`; re-run with
   `--approve-payload <sha256>` to approve it. An identical approved payload is replayed from the
   in-process cache rather than uploaded twice.
@@ -232,16 +243,16 @@ python3 kg.py reason --backend cloud --approve-payload <sha256> "..."
 python3 kg.py solve --backend cloud "Develop a strategy for a 4B model on a 6 GB GPU"
 ```
 
-A hash approves only the exact payload it hashes. If local planning produces a different payload
-(for example because a new plan was generated), the command refuses, prints the new payload, and
-requires its approval; nothing is sent.
+A hash approves only the payload it hashes. If local planning produces a different payload, for
+example after generating a new plan, the command refuses, prints the new payload and requires
+approval again; nothing is sent.
 
 The UI selector is **Reasoning backend: Local / Cloud** on the Ask form (applies to Reasoning
 and Solve modes). Local mode works with no cloud credentials configured.
 
 ## Installation and Requirements
 
-Standard library Python (3.11+), plus the PDF toolchain and two local model runtimes:
+Requirements: Python 3.11+ (standard library only), a PDF toolchain and two local model runtimes:
 
 | Component | Requirement | Measured on the reference host |
 |---|---|---|
@@ -293,9 +304,9 @@ cp kg.local.env.example kg.local.env     # git-ignored
 Precedence: **CLI flag > environment > `kg.local.env` > built-in default**. The file is read at
 import; the environment is never overwritten by it. `KG_CONFIG_FILE` points at a different file.
 `python3 kg.py config` prints the resolved settings, any ambient override that conflicts with
-`kg.local.env` (the environment still wins, but is reported), the database path and the protected
-boundary state: all four required registries must be readable or the boundary fails closed and
-refuses every arXiv id.
+`kg.local.env` (the environment still wins, but is reported), the database path and the
+protected-corpus state: all four required registries must be readable or the check fails closed
+and refuses every arXiv id.
 
 The UI and the worker read the same values, so they cannot disagree about which endpoint or
 model they use. If you point `KG_LLM_MODEL` at a different model after a paper is complete, the
@@ -363,17 +374,18 @@ Exit codes: `ask` returns `0` answered, `1` no evidence (no model call), `2` end
 unreachable. `ingest-pdf` returns `0` ingested or already present, `2` extraction failed with the
 graph unchanged.
 
-## Current Implementation Status
+## Status
 
-Implemented and tested: KG-01 through KG-14 (graph, ingestion, retrieval, interface, claims,
-continuous processing, semantic retrieval, reasoning, local extractor, arXiv acquisition,
-gap-driven bounded solving, interactive knowledge expansion in the web interface, optional
-cloud reasoning with exact-payload approval).
-Per-milestone acceptance reports are in `KG_0*_REPORT.md`, `KG_10_*.md`,
+The product implements graph storage, PDF ingestion, hybrid retrieval, the web interface,
+background claim extraction, semantic retrieval, evidence-grounded reasoning, the local
+extractor, arXiv acquisition, gap-driven solving, interactive knowledge expansion and optional
+cloud reasoning with exact-payload approval.
+
+Detailed implementation reports are in `KG_0*_REPORT.md`, `KG_10_*.md`,
 `KG_11_IMPLEMENTATION_REPORT.md`, `KG_12_IMPLEMENTATION_REPORT.md`,
 `KG_13_MODEL_COMPARISON_REPORT.md` and `KG_14_CLOUD_REASONING_REPORT.md`.
 
-Production knowledge base, measured read-only on 2026-12-15:
+A local knowledge base, measured read-only on 2026-12-15:
 
 | Measure | Value |
 |---|---|
@@ -394,14 +406,13 @@ content-addressed row with two spans. Claims carry two extraction-model labels
 (`qwen3:4b-instruct`, `qwen3:4b-instruct-2507-q4_K_M`) because the worker's model changed; the
 provenance is therefore not uniform across the corpus.
 
-The three most recently integrated papers contributed 69 unique claims. The corrected worker
-processed their remaining 132 chunks in about 21.5 minutes (~9.8 s per chunk including skips and
-indexing). These numbers describe the graph's size; they are not evidence of answer quality or
-of scientific reasoning accuracy.
+The three most recently integrated papers contributed 69 unique claims. The worker processed
+their remaining 132 chunks in about 21.5 minutes (~9.8 s per chunk including skips and indexing).
+These numbers describe the graph's size; they are not evidence of answer quality or of
+scientific reasoning accuracy.
 
-The production graph these figures describe lives on the operator's machine and is not
-published. Nothing in this repository depends on it: `kg.py` creates an empty graph on first use
-and fills it by ingestion.
+The graph these figures describe is not published. Nothing in this repository depends on it:
+`kg.py` creates an empty graph on first use and fills it by ingestion.
 
 Not implemented: multi-user access, authentication, distributed workers, a vector database,
 relation learning beyond cue phrases, and any evaluation showing that more knowledge improves
@@ -425,8 +436,8 @@ Two suites share `tests/`:
 Measured on 2026-12-15 on the reference host, product suite run per file: 13 modules, **114
 passed**. In a checkout without the corpus described below, 91 pass and 23 skip.
 
-Some product tests ingest the admitted development corpus — three canonical texts and the frozen
-GLiNER2 extraction baseline. Those files are held under the papers' own copyright and are
+Some product tests ingest the development corpus: three canonical texts and the frozen GLiNER2
+extraction baseline. Those files are held under the papers' own copyright and are
 deliberately not published, so the tests that need them skip when the files are absent rather
 than fail. They check:
 
@@ -446,22 +457,23 @@ The gate is `kg.corpus_available()`, so nothing is skipped silently once the fil
   credit a result to the wrong method. Deterministic checks catch some of this, not all.
 - **Citation validation is not entailment.** A validated reference proves the characters exist
   among the retrieved passages. It does not prove the passage supports the sentence.
-- **Entity types can be wrong.** A metric may be labelled `method`; stored as-is and visible.
+- **Entity types can be wrong.** A metric may be labelled `method`; the error is stored and
+  visible.
 - **Relation extraction is conservative by design.** Only explicit cue phrases between two
   mentions in one sentence become edges, so recall is low (83 relations over 10 papers).
-- **Claim coverage varies widely.** From 6 to 536 claims per paper; benchmark tables are skipped
-  and prose style matters more than paper length.
+- **Claim coverage varies widely.** Coverage ranges from 6 to 536 claims per paper. Benchmark
+  tables are skipped, and prose style matters more than paper length.
 - **PDF layout hurts extraction.** Two-column merges, running headers and bibliography
-  boundaries degrade canonical text, and everything downstream inherits that.
+  boundaries degrade canonical text, and downstream extraction inherits those errors.
 - **More knowledge is not yet shown to help.** Adding three papers made more evidence reachable
   but did not improve the synthesised answer in the recorded comparison.
-- **Gap solving is bounded, not autonomous.** `kg.py solve` makes at most 2 iterations and 5
-  gaps (defaults), acquires only explicitly authorised ids, and still relies on lexical/semantic
-  relevance to call a gap addressed. Hardware-specific gaps are reported as requiring runtime
+- **Gap solving is bounded, not autonomous.** `kg.py solve` defaults to at most 2 iterations and
+  5 gaps, acquires only explicitly authorised ids, and relies on lexical/semantic relevance to
+  decide whether a gap is addressed. Hardware-specific gaps are reported as requiring runtime
   evidence rather than resolved by an arXiv paper.
 - **Solve mode in the web interface is preview-first.** The page lists gaps, classifications and
-  arXiv recommendations; nothing is downloaded until the operator ticks publications and
-  submits the approval form. Approved items still pass the licence, duplicate and
+  arXiv recommendations; nothing is downloaded until you select publications and
+  submit the approval form. Approved items still pass the licence, duplicate and
   protected-corpus gates. Newly integrated text is searchable immediately while claim
   extraction stays queued, and the page labels that state *Partial enrichment* until the claim
   run and semantic index complete.
@@ -486,7 +498,7 @@ The gate is `kg.corpus_available()`, so nothing is skipped silently once the fil
 
 ## Roadmap
 
-Ordered by what the current system cannot do, not by ambition:
+Ordered by current capability gaps:
 
 1. Entailment checking for citations beyond character existence (a second model pass or a
    trained verifier), measured against the existing deterministic checks.
@@ -498,40 +510,40 @@ Ordered by what the current system cannot do, not by ambition:
 5. A retrieval-quality harness on a fixed question set, so semantic changes are measured rather
    than argued.
 
-KG-11 (gap-driven bounded solving) and KG-12 (interactive knowledge expansion in the web
-interface) are implemented; the first two items remain open.
+Gap-driven solving and interactive knowledge expansion are implemented; the first two items
+remain open.
 
 ## Licensing
 
 **No `LICENSE` file is present, and none has been chosen.** Absent one, default copyright
-applies: the code is not granted for reuse. Selecting a licence is an operator decision. Until
+applies: the code is not granted for reuse. Selecting a licence is a maintainer decision. Until
 it is made, treat the repository as all rights reserved.
 
 The material in this repository has mixed provenance, and no single licence can cover all of it:
 
 | Item | Status |
 |---|---|
-| Code written for this project | No licence granted; operator decision pending |
+| Code written for this project | No licence granted; decision pending |
 | `gold_set/` annotations | Authored here; same status as the code |
 | OpenAlex metadata (`data/manifest.jsonl`) | OpenAlex is CC0; derived rows carry attribution in the file |
 | Canonical texts, PDFs, LaTeX sources | **Not in this repository.** Under the papers' own copyright; `.gitignore` keeps them out |
 | Model weights (GLiNER2, embedders) | **Not in this repository.** Downloaded at setup under their own licences |
 
 Both layers are therefore compatible with publication as they stand: neither ships third-party
-full text or weights. The benchmark layer's `src/ingest/fetch_arxiv.py` states the same boundary
-for arXiv sources.
+full text or weights. The benchmark layer's `src/ingest/fetch_arxiv.py` applies the same
+restriction to arXiv sources.
 
 ## Repository Scope
 
 Tracked: the engine, interface, extractor and embedder; the benchmark layer (`src/`,
 `ontology.yaml`, `gold_set/`, `eval/`, `prompts/`, `docs/specs/`); both test suites; the
-milestone reports; and this documentation.
+implementation reports; and this documentation.
 
 Untracked by design, and listed in `.gitignore`:
 
-- the production graph (`knowledge_graph.sqlite3`) and its backups;
+- the local graph (`knowledge_graph.sqlite3`) and its backups;
 - ingested PDFs and canonical texts;
-- the admitted development corpus and the frozen extraction baseline the product tests read;
+- the development corpus and the frozen extraction baseline the product tests read;
 - model caches and weights;
 - local configuration (`kg.local.env`, `.env`);
 - every historical experiment artifact.
