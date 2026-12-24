@@ -88,6 +88,20 @@ def fake_record():
     }
 
 
+def test_unsupported_statement_is_not_presented_as_an_ordinary_assumption(tmp_path, monkeypatch):
+    db = kg.connect(build(tmp_path, monkeypatch), migrate=False)
+    record = fake_record()
+    final = record["final"]
+    final["answer"] = "Assumption:\n- Faster on every GPU.\n- Same batch size."
+    final["verification"]["findings"] = [
+        {"kind": "ASSUMPTION", "text": "Faster on every GPU.", "issues": [{"check": "NO_CITATION"}]},
+        {"kind": "ASSUMPTION", "text": "Same batch size.", "issues": []}]
+    page = ui.solve_html(db, record, "q")
+    assert "Unsupported: </strong>Faster on every GPU." in page
+    assert "Explicit assumption</td><td>Same batch size." in page
+    db.close()
+
+
 def test_solve_mode_shows_answer_gaps_candidates_and_stop_reason_without_acquiring(tmp_path,
                                                                                    monkeypatch):
     db_path = build(tmp_path, monkeypatch)
@@ -211,20 +225,24 @@ def test_completed_enrichment_is_distinguished_from_partial(tmp_path, monkeypatc
     assert "2/2 chunks" in page and "5 claims" in page
 
 
-def test_unavailable_model_in_solve_mode_still_shows_retrieval(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["solve", "reason"])
+def test_unavailable_model_still_shows_retrieval(tmp_path, monkeypatch, mode):
     db_path = build(tmp_path, monkeypatch)
     monkeypatch.setattr(kg, "LLM_URL", "http://127.0.0.1:1/api/chat")
 
     def boom(*a, **k):
         raise kg.ExtractionError("LLM_UNAVAILABLE:test")
 
-    monkeypatch.setattr(kg, "solve", boom)
+    monkeypatch.setattr(kg, mode, boom)
     httpd, base = serve(db_path)
     try:
-        status, page = post(base + "/ask", [("q", "FlashAttention tiling"), ("mode", "solve")])
+        status, page = post(base + "/ask", [("q", "FlashAttention tiling"), ("mode", mode)])
         assert status == 503 and "Local model unavailable" in page
-        assert "Supporting evidence" in page and 'id="sev0"' in page
-        assert "Insufficient evidence" in page
+        if mode == "solve":
+            assert "Supporting evidence" in page and 'id="sev0"' in page
+            assert "Insufficient evidence" in page
+        else:
+            assert "No synthesis was produced" in page and 'id="ev0"' in page
     finally:
         httpd.shutdown()
         httpd.server_close()

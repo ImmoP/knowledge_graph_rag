@@ -36,8 +36,9 @@ MAX_UPLOAD = 60 * 1024 * 1024
 INGEST_LOCK = threading.Lock()   # one writer in this process; SQLite's lock covers other processes
 SOLVE_LOCK = threading.Lock()    # one interactive solve at a time; a second submission is refused
 CLOUD_PENDING = {}               # (question, mode) -> exact payload hash shown for approval
-SQUASH = re.compile(r"\s+")      # collapse runs of whitespace for display
 e = html.escape
+STYLE = Path(__file__).with_suffix(".css").read_text(encoding="utf-8")
+SCRIPT = Path(__file__).with_suffix(".js").read_text(encoding="utf-8")
 
 
 # ---------------------------------------------------------------- synthesis usage and cloud approval
@@ -90,9 +91,10 @@ def cloud_approval_html(db, question, mode, info, changed=False):
         f'<code>{e(info["model"])}</code> · payload <b>{info["payload_bytes"]}</b> bytes · '
         f'SHA-256 <code>{e(info["payload_sha256"])}</code> · cloud call '
         f'{info["call_number"]} of at most {info["max_calls"]}</p>'
-        '<h3>Exact evidence payload that would be transmitted</h3>'
+        '<h3 id="payload-title">Exact evidence payload that would be transmitted</h3>'
+        '<div class="payload" role="region" aria-labelledby="payload-title" tabindex="0">'
         + rendered +
-        '<details><summary class="cite">exact JSON request body (credential header excluded)'
+        '</div><details><summary class="cite">Exact JSON request body (credential header excluded)'
         f'</summary><pre>{e(info["payload"])}</pre></details>'
         '<form method="post" action="/ask" enctype="multipart/form-data" '
         'data-pending="Sending the approved payload to Ollama Cloud and verifying the answer">'
@@ -246,27 +248,55 @@ def services_html(db_path):
     return '<ul class="services">' + "".join(cards) + "</ul>"
 
 
+# Verified against admitted title pages and local arXiv records. papers.title is
+# only the first nonblank line of a PDF, not bibliographic metadata.
+VERIFIED_TITLES = {
+    "R030": "OPT: Open Pre-trained Transformer Language Models",
+    "X001": "The Pile: An 800GB Dataset of Diverse Text for Language Modeling",
+    "X002": "Holistic Evaluation of Language Models",
+    "PDF:b3bcdada6c8c4fa5": "Model Alignment as Prospect Theoretic Optimization",
+    "ARXIV:2305.18290": "Direct Preference Optimization: Your Language Model is Secretly a Reward Model",
+    "ARXIV:2205.14135": "FlashAttention: Fast and Memory-Efficient Exact Attention with IO-Awareness",
+    "ARXIV:2307.08691": "FlashAttention-2: Faster Attention with Better Parallelism and Work Partitioning",
+    "ARXIV:2402.02750": "KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache",
+    "ARXIV:2210.17323": "GPTQ: Accurate Post-Training Quantization for Generative Pre-trained Transformers",
+    "ARXIV:2309.06180": "Efficient Memory Management for Large Language Model Serving with PagedAttention",
+}
+
+
+def paper_titles(db):
+    titles = VERIFIED_TITLES.copy()
+    if kg.has_acquisitions(db):
+        for pid, title in db.execute(
+                "SELECT p.paper_id, a.title FROM acquisitions a JOIN papers p"
+                " ON p.paper_id=a.paper_id WHERE a.state='integrated' AND a.title IS NOT NULL"):
+            if title.strip():
+                titles[pid] = title.strip()
+    return titles
+
+
 def paper_rows(db):
-    return db.execute(
-        "SELECT p.paper_id, p.title, p.chars, p.extraction, p.assertion_status, p.ingested_at,"
+    titles = paper_titles(db)
+    rows = db.execute(
+        "SELECT p.paper_id, p.chars, p.extraction, p.assertion_status, p.ingested_at,"
         " p.pdf_sha256 IS NOT NULL,"
         " (SELECT count(*) FROM mentions m WHERE m.paper_id=p.paper_id),"
         " (SELECT count(*) FROM relations r WHERE r.paper_id=p.paper_id),"
         " (SELECT count(*) FROM claims c WHERE c.paper_id=p.paper_id),"
         " r.status, r.done, r.total, r.rejected, r.detail"
         " FROM papers p LEFT JOIN claim_runs r ON r.paper_id=p.paper_id"
-        " ORDER BY p.ingested_at, p.paper_id").fetchall()
+        " ORDER BY p.ingested_at, p.paper_id")
+    return [(pid, titles.get(pid, pid), *rest) for pid, *rest in rows]
 
 
-def stats_html(db):
+def stats_html(db, rows):
     s = kg.stats(db)
-    papers = {r[0]: r[1] for r in paper_rows(db)}
     totals = "".join(f'<tr><th scope="row">{e(k.replace("_", " "))}</th><td>{v}</td></tr>'
                      for k, v in s.items() if k != "documents")
     docs = "".join(
-        f'<tr><td>{e(pid)}</td><td>{e(papers.get(pid, "")[:70])}</td>'
+        f'<tr><td>{e(pid)}</td><td>{e(title)}</td>'
         f'<td>{chars}</td><td>{mentions}</td><td>{relations}</td><td>{claims}</td></tr>'
-        for pid, _title, chars, *_rest, mentions, relations, claims in paper_rows(db))
+        for pid, title, chars, _, _, _, _, mentions, relations, claims, *_ in rows)
     q = kg.queue_summary(db)
     pct = round(100 * q["chunks_done"] / q["chunks_total"]) if q["chunks_total"] else 0
     index = kg.index_status(db) if kg.has_embeddings(db) else None
@@ -282,7 +312,8 @@ def stats_html(db):
             + '<form method="post" action="/index" style="display:inline">'
               '<button type="submit">Index next batch</button></form>')
     progress = (
-        f'<div class="card"><b>Corpus enrichment</b> — '
+        f'<div class="card"><b>Corpus enrichment</b><progress aria-label="Chunks processed" '
+        f'max="100" value="{pct}"></progress>'
         f'{q["chunks_done"]} of {q["chunks_total"]} chunks processed ({pct}%) · '
         f'{q["claims"]} claims stored · {q["rejected"]} extraction objects rejected<br>'
         + " · ".join(f"{e(k)}: {v}" for k, v in q["states"].items() if v)
@@ -291,8 +322,9 @@ def stats_html(db):
         + '</div>')
     return (
         '<section id="stats"><h2>Graph statistics</h2>'
-        f'<table><caption>Totals</caption><tbody>{totals}</tbody></table>'
+        '<p class="note">Run queued claim extraction with <code>python3 kg.py claims-run</code>.</p>'
         + progress +
+        f'<table><caption>Totals</caption><tbody>{totals}</tbody></table>'
         "<table><caption>Per paper</caption><thead><tr><th>paper</th><th>title</th>"
         "<th>chars</th><th>mentions</th><th>relations</th><th>claims</th></tr></thead>"
         f"<tbody>{docs}</tbody></table>"
@@ -301,7 +333,7 @@ def stats_html(db):
 
 
 def control(pid, run_status, action, label):
-    return (f'<form method="post" action="/claims" style="display:inline">'
+    return ('<form method="post" action="/claims" enctype="multipart/form-data" style="display:inline">'
             f'<input type="hidden" name="paper" value="{e(pid)}">'
             f'<input type="hidden" name="action" value="{e(action)}">'
             f'<button type="submit">{e(label)}</button></form> ')
@@ -312,7 +344,7 @@ def run_cell(pid, run_status, done, total, rejected, detail):
     if run_status is None:
         return ("<b>not scheduled</b><br>" + control(pid, run_status, "enqueue", "Schedule"))
     finished = len([i for i in str(done or "").split(",") if i.strip().isdigit()])
-    state = (f'<b>{e(run_status)}</b> {finished}/{total or "?"} chunks'
+    state = (f'<b class="state {e(run_status)}">{e(run_status)}</b> {finished}/{total or "?"} chunks'
              f' · {rejected or 0} rejected')
     if detail and run_status in ("FAILED", "PAUSED"):
         state += f'<br><span class="detail">{e(str(detail)[:200])}</span>'
@@ -326,156 +358,131 @@ def run_cell(pid, run_status, done, total, rejected, detail):
     return state
 
 
-def papers_html(db):
-    rows = paper_rows(db)
+def papers_html(rows):
     if not rows:
-        return '<section id="papers"><h2>Paper library</h2><p>No papers yet.</p></section>'
+        return ('<section id="papers"><h2>Paper library</h2><p>No papers yet. Add a PDF above '
+                'or <a href="/#discovery">search arXiv</a> to build your evidence base.</p></section>')
     body = ""
     for (pid, title, chars, extraction, status, ingested, has_pdf, mentions, relations,
          claims, run_status, done, total, rejected, detail) in rows:
+        try:
+            stamp = datetime.fromisoformat(ingested)
+        except ValueError:
+            stamp = None
+        date = '<span class="note">Date unavailable</span>'
+        if stamp and stamp.tzinfo:
+            utc = stamp.astimezone(timezone.utc)
+            date = f'<time class="note" datetime="{utc.isoformat()}">{utc.date()} UTC</time>'
         body += (
-            f'<tr><td><code>{e(pid)}</code></td><td>{e(title)}</td>'
-            f'<td>{claims}</td>'
-            f'<td>{run_cell(pid, run_status, done, total, rejected, detail)}</td>'
-            f'<td>{mentions} / {relations}</td>'
-            f'<td title="{e(status)}">'
-            f'{"ingested · pdf stored" if has_pdf else "ingested · text only"}</td>'
-            f'<td><code>{e(extraction)}</code><br><code>{e(ingested)}</code></td></tr>')
+            f'<tr data-claims="{claims}"><td><strong>{e(title)}</strong><details><summary><code>{e(pid)}</code></summary>'
+            f'{mentions} mentions / {relations} relations<br>Model: <code>{e(extraction)}</code>'
+            f'<br>{e(status)}</details></td>'
+            f'<td>{"ingested · pdf stored" if has_pdf else "ingested · text only"}'
+            f'<br>{date}</td>'
+            f'<td><a href="/claims?paper={quote(pid)}">{claims} claims</a></td>'
+            f'<td>{run_cell(pid, run_status, done, total, rejected, detail)}</td></tr>')
     return (
         '<section id="papers"><h2>Paper library</h2>'
-        '<p class="note">Ingestion (searchable immediately) and claim extraction are '
-        "independent: a paper is listed here the moment its PDF is integrated, whether or not "
-        "its claims have been extracted. The worker (<code>python3 kg.py claims-run</code>) or "
-        "the buttons below advance extraction.</p>"
-        '<table><thead><tr><th>paper</th><th>title</th><th>claims</th>'
-        '<th>claim extraction</th><th>mentions / relations</th><th>ingestion</th>'
-        '<th>extraction model<br>ingested (UTC)</th></tr></thead>'
+        '<p class="note">Papers are searchable as soon as they’re integrated. Claim extraction runs separately.</p>'
+        '<label>Sort by <select id="sort-papers"><option value="date">Integration date · newest first</option>'
+        '<option value="title">Publication title · A–Z</option>'
+        '<option value="claims">Claim count · highest first</option></select></label>'
+        '<table><thead><tr><th>Publication</th><th>Full text / integrated</th><th>Claims</th>'
+        '<th>Claim extraction</th></tr></thead>'
         f"<tbody>{body}</tbody></table></section>")
 
 
-def forms_html():
+def forms_html(question, mode, backend):
     return f"""
-<section id="ingest"><h2>Add a paper</h2>
-<form method="post" action="/ingest" enctype="multipart/form-data" data-pending="Ingesting: canonicalising, extracting with GLiNER2, writing one transaction">
+<section id="ask"><h2>Research</h2>
+<form method="post" action="/ask" enctype="multipart/form-data" data-pending="Retrieving evidence and calling the local model">
+  <label for="question">Ask a question</label>
+  <textarea id="question" name="q" rows="3" required placeholder="How does KTO differ from DPO?">{e(question)}</textarea>
+  <div class="tools">
+    <fieldset><legend>Mode</legend>
+      <label><input type="radio" name="mode" value="standard" {'checked' if mode == 'standard' else ''}>Fast</label>
+      <label><input type="radio" name="mode" value="reason" {'checked' if mode == 'reason' else ''}>Reasoning</label>
+      <label><input type="radio" name="mode" value="solve" {'checked' if mode == 'solve' else ''}>Solve</label>
+    </fieldset>
+    <label>Backend <select name="backend" data-default="{e(backend)}">
+      <option value="local">Local</option>
+      <option value="cloud" {'selected' if backend == 'cloud' and mode != 'standard' else ''}>Cloud</option>
+    </select></label>
+    <button type="submit">Ask</button>
+  </div>
+  <p id="hint" class="note" aria-live="polite">Fast uses local synthesis only. Cloud requires Reasoning or Solve and exact payload approval.</p>
+</form>
+<details><summary>How the research modes work</summary>
+<p>Fast retrieves graph and text evidence for a direct answer. Reasoning breaks down complex
+questions, computes bounded arithmetic and checks findings. Simple questions take the fast path.</p>
+<p>Solve (knowledge expansion) also identifies gaps and searches arXiv. No publication is
+acquired without explicit selection and approval. Local synthesis never falls back to Cloud.</p>
+<p>A validated reference matches a retrieved passage. It does not prove that the passage
+supports the conclusion. Extracted claims and model inferences are not confirmed facts.</p></details>
+</section>
+<section id="ingest"><details><summary>Add a paper</summary>
+<form method="post" action="/ingest" enctype="multipart/form-data" data-pending="Ingesting PDF and extracting entities">
   <label>PDF file <input type="file" name="file" accept="application/pdf,.pdf" required></label>
   <button type="submit">Ingest PDF</button>
-  <p class="note">Duplicate PDF or duplicate text is refused and nothing is written. A failed
-  extraction leaves the graph untouched. Max {MAX_UPLOAD // 2**20} MB.</p>
-</form></section>
-
-<section id="ask"><h2>Ask a question</h2>
-<form method="post" action="/ask" enctype="multipart/form-data" data-pending="Retrieving evidence and calling the local model"
-  data-pending-solve="Solving: reasoning, identifying gaps, searching arXiv — no publication is acquired automatically">
-  <label>Question <input type="text" name="q" size="70" required
-    placeholder="How does KTO differ from DPO?"></label>
-  <label>Mode <select name="mode">
-    <option value="standard">Standard answer</option>
-    <option value="reason">Scientific reasoning (decompose, verify)</option>
-    <option value="solve">Solve (identify gaps, find literature, re-answer)</option>
-  </select></label>
-  <label>Reasoning backend <select name="backend">
-    <option value="local"{' selected' if kg.REASON_BACKEND != 'cloud' else ''}>Local (default, offline)</option>
-    <option value="cloud"{' selected' if kg.REASON_BACKEND == 'cloud' else ''}>Cloud (requires exact payload approval)</option>
-  </select></label>
-  <button type="submit">Ask</button>
-  <p class="note">Hybrid retrieval (graph + full text), then {e(kg.LLM_MODEL)}. Every citation
-  is checked against the retrieved spans before it is shown. Reasoning mode decomposes a
-  complex question, reserves evidence per subquestion, computes bounded arithmetic and verifies
-  the result deterministically; a simple factual question still takes the standard path. Solve
-  mode runs the bounded gap loop: it shows the answer, supporting evidence, knowledge gaps and
-  classifications, recommended publications with licence and gap, and unresolved questions. It
-  acquires nothing until you explicitly approve a publication below the answer. The reasoning
-  backend applies to Reasoning and Solve: local is the default and never falls back to cloud.
-  Cloud synthesis first displays the question and exact evidence payload and transmits nothing
-  until you approve that specific payload; local retrieval and citation validation are the
-  same in both modes.</p>
-</form></section>
-
+  <p class="note">Maximum {MAX_UPLOAD // 2**20} MB. Duplicate PDFs and duplicate text are refused.
+  Failed extraction leaves the graph untouched.</p>
+</form></details></section>
 <section id="entities"><h2>Entity search</h2>
 <form method="get" action="/search">
   <label>Entity <input type="text" name="q" size="40" required placeholder="The Pile"></label>
   <button type="submit">Search</button>
-</form></section>
-"""
+</form></section>"""
 
 
-def page_html(db_path, db, banner=None, extra="", discovery=False, topic=""):
+def page_html(db_path, db, banner=None, extra="", discovery=False, topic="", view="ask",
+              question="", mode="standard", backend=None):
     banner_html = ""
     if banner:
         kind, text = banner
         banner_html = f'<p class="banner {kind}" role="status">{text}</p>'
+    services = services_html(db_path)
+    unavailable = services.count('class="svc unavailable"')
+    health = f"{unavailable} unavailable" if unavailable else "All available"
+    rows = paper_rows(db)
+    recent = "".join(
+        f'<li><a href="/claims?paper={quote(r[0])}">{e(r[1])}</a><span>{r[9]} claims</span></li>'
+        for r in reversed(rows[-3:]))
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Knowledge graph</title>
-<style>
-:root {{ color-scheme: light dark; }}
-body {{ font: 15px/1.5 -apple-system, system-ui, sans-serif; max-width: 64rem;
-        margin: 0 auto; padding: 1.5rem 1rem 4rem; }}
-h1 {{ font-size: 1.4rem; margin: 0 0 .2rem; }}
-h2 {{ font-size: 1.1rem; margin: 1.8rem 0 .6rem; border-bottom: 1px solid #8884;
-      padding-bottom: .3rem; }}
-code, pre {{ font: 12.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; }}
-pre {{ white-space: pre-wrap; overflow-wrap: anywhere; background: #8881; padding: .6rem;
-       border-radius: 6px; margin: .4rem 0 0; }}
-table {{ border-collapse: collapse; width: 100%; font-size: 13.5px; }}
-caption {{ text-align: left; font-weight: 600; padding: .4rem 0; }}
-th, td {{ text-align: left; padding: .3rem .5rem; border-bottom: 1px solid #8883;
-          vertical-align: top; }}
-form {{ margin: .5rem 0; }}
-label {{ display: inline-block; margin: .3rem .6rem .3rem 0; }}
-input[type=text] {{ font: inherit; padding: .3rem .45rem; }}
-button {{ font: inherit; padding: .35rem .9rem; }}
-ul.services {{ list-style: none; padding: 0; display: grid; gap: .5rem;
-               grid-template-columns: repeat(auto-fit, minmax(17rem, 1fr)); }}
-ul.services li {{ border: 1px solid #8884; border-radius: 8px; padding: .6rem .8rem; }}
-.dot {{ display: inline-block; width: .6rem; height: .6rem; border-radius: 50%;
-        margin-right: .4rem; }}
-.available .dot {{ background: #199e4d; }}
-.unavailable .dot {{ background: #c62828; }}
-.detail {{ font-size: 13px; white-space: pre-wrap; }}
-.banner {{ padding: .6rem .9rem; border-radius: 8px; border: 1px solid #8884; }}
-.banner.ok {{ border-left: 4px solid #199e4d; }}
-.banner.warn {{ border-left: 4px solid #b26a00; }}
-.banner.bad {{ border-left: 4px solid #c62828; }}
-.note {{ font-size: 13px; opacity: .8; }}
-.card {{ border: 1px solid #8884; border-radius: 8px; padding: .7rem .9rem; margin: .7rem 0; }}
-.meta {{ font-size: 13px; }}
-.cite {{ font-size: 12.5px; }}
-.badge {{ font-size: 11.5px; border: 1px solid #8886; border-radius: 999px;
-          padding: .05rem .5rem; margin-left: .3rem; white-space: nowrap; }}
-.badge.bad {{ border-color: #c62828; color: #c62828; }}
-.claim {{ border-left: 3px solid #8886; }}
-h3 {{ font-size: 1rem; margin: 1.1rem 0 .4rem; }}
-#busy {{ position: fixed; bottom: 0; left: 0; right: 0; padding: .8rem 1rem;
-         background: #ffb02e22; border-top: 2px solid #ffb02e; font-weight: 600; }}
-</style></head><body>
-<h1>Foundational AI knowledge graph</h1>
-<p class="note">Local interface over <code>kg.py</code> · graph <code>{e(str(db_file(db_path)))}</code></p>
+<title>Foundational AI · Research workspace</title>
+<style>{STYLE}</style></head><body>
+<a class="skip" href="#workspace">Skip to workspace</a>
+<header><h1><svg aria-hidden="true" viewBox="0 0 32 32" width="30" height="30">
+<path d="M5 16L18 5L27 22L5 16L13 28L18 5" fill="none" stroke="currentColor" stroke-width="2"/>
+<circle cx="5" cy="16" r="4"/><circle cx="18" cy="5" r="4"/><circle cx="27" cy="22" r="4"/>
+<circle cx="13" cy="28" r="3"/></svg>Foundational AI <span>Knowledge graph</span></h1>
+<a class="health {'warn' if unavailable else 'ok'}" href="/#services">System: {health}</a></header>
+<div class="layout"><nav aria-label="Workspace">
+<a href="/#ask">Research</a>
+<a href="/#papers">Paper library</a>
+<a href="/#discovery">Discovery</a>
+<hr>
+<a href="/#entities">Entities</a>
+<a href="/claims">Claims</a>
+<hr>
+<a href="/#stats">Processing &amp; stats</a>
+<a href="/#services">System</a>
+</nav>
+<main id="workspace" tabindex="-1" data-view="{e(view)}">
 {banner_html}
-<section id="services"><h2>Service availability</h2>{services_html(db_path)}</section>
-{stats_html(db)}
-{papers_html(db)}
-{forms_html()}
-{discovery_html(db, None, topic) if discovery else ""}
+{forms_html(question, mode, backend or kg.REASON_BACKEND)}
 {extra}
-<div id="busy" hidden></div>
-<script>
-for (const form of document.querySelectorAll("form[data-pending]")) {{
-  form.addEventListener("submit", () => {{
-    const busy = document.getElementById("busy");
-    const t0 = Date.now();
-    busy.hidden = false;
-    form.querySelector("button").disabled = true;
-    const mode = form.querySelector("select[name=mode]");
-    const pending = (mode && mode.value === "solve" && form.dataset.pendingSolve)
-      || form.dataset.pending;
-    const tick = () => {{ busy.textContent = pending +
-      " — " + Math.round((Date.now() - t0) / 1000) + " s"; }};
-    tick(); setInterval(tick, 500);
-  }});
-}}
-</script>
+<section id="recent"><h3>Recent papers <span class="note">{len(rows)} in library</span></h3>
+<ul>{recent}</ul><a href="/#papers">{'View paper library' if rows else 'Add your first PDF'}</a></section>
+{papers_html(rows)}
+{discovery_html(db, None, topic) if discovery else ""}
+{stats_html(db, rows)}
+<section id="services"><h2>System · Service availability</h2>
+<p class="note">Graph <code>{e(str(db_file(db_path)))}</code></p>{services}</section>
+<div id="busy" hidden role="status"></div>
+</main></div>
+<script>{SCRIPT}</script>
 </body></html>"""
 
 
@@ -492,11 +499,13 @@ def answer_html(db, result, question):
         return (f'<a class="cite" href="#ev{i}">{match.group(0)}</a>'
                 if i is not None else match.group(0))
 
-    titled = {r[0]: r[1] for r in paper_rows(db)}
+    titled = paper_titles(db)
     body = kg.CITATION.sub(link, e(result["answer"]).strip()) if result.get("answer") else ""
     seeds = "; ".join(result.get("seeds") or []) or "none"
     out = [f'<section id="answer"><h2>Answer</h2><p><b>Q:</b> {e(question)}</p>']
-    if result["status"] != "OK":
+    if result["status"] == "LLM_UNAVAILABLE":
+        out.append('<p class="banner warn">No synthesis was produced. Retrieved passages remain available.</p>')
+    elif result["status"] != "OK":
         out.append(f'<p class="banner warn">Insufficient evidence: {e(result["detail"])}. '
                    "No model call was made, so nothing is asserted.</p>")
     else:
@@ -523,27 +532,68 @@ def answer_html(db, result, question):
         for ev in claims:
             out.append(claim_card(ev.claim, titled,
                                   anchor=f'#ev{index[ev.key]}', cite=ev.cite()))
-    out.append(f'<h2>Evidence ({len(evidence)} passages, exact canonical offsets)</h2>')
+    out.append(f'<details id="evidence" open><summary>Evidence ({len(evidence)} passages)</summary>')
     if not evidence:
-        out.append('<p>No passage matched the question.</p>')
+        out.append('<p>No passage matched the question. Try another term or '
+                   '<a href="/#discovery">search arXiv</a>.</p>')
     for i, ev in enumerate(evidence):
         cited = ev.key in valid
         badge = ('<span class="badge">cited · reference validated</span>' if cited
                  else '<span class="badge">retrieved · not cited</span>')
         out.append(
             f'<div class="card" id="ev{i}">'
-            f'<div class="meta"><code>{e(ev.paper_id)}</code> · {e(titled.get(ev.paper_id, "")[:110])}'
+            f'<div class="meta"><code>{e(ev.paper_id)}</code> · {e(titled.get(ev.paper_id, ""))}'
             f'{badge}<br>canonical offsets <b>{ev.start}–{ev.end}</b> · '
             f'retrieved as <code>{e(ev.source)}</code> from <code>{e(ev.origin)}</code>'
             f' · via <b>{e(ev.via)}</b>'
             + (f' · {e(ev.surface)}' if ev.surface else "") + "</div>"
-            f"<pre>{e(ev.text.strip())}</pre>"
+            f"<pre>\n{e(ev.text)}</pre>"
             + (f'<div class="meta">reading view of the same characters, two-column gutter '
                f're-ordered into reading order; the offsets above still address the canonical '
-               f'text</div><pre>{e(ev.body.strip())}</pre>' if ev.view else "")
+               f'text</div><pre>{e(ev.body)}</pre>' if ev.view else "")
             + "</div>")
-    out.append("</section>")
+    out.append("</details></section>")
     return "".join(out)
+
+
+def scientific_answer(text, linked, findings):
+    """Style the existing answer sections without changing their text or citation keys."""
+    unsupported = {f["text"] for f in findings if unsupported_finding(f)}
+    lines = []
+    for line in text.split("\n"):
+        statement = line.removeprefix("- ")
+        if statement in unsupported:
+            bullet = "- " if line.startswith("- ") else ""
+            rendered = f'{bullet}<strong class="bad">Unsupported: </strong>{linked(statement)}'
+        elif line in ("Direct evidence:", "Derived inference:", "Assumption:",
+                      "Proposed hypothesis:", "Missing evidence:", "Unresolved conflicts:",
+                      "Calculations (computed, not published measurements):"):
+            rendered = f'<strong>{e(line)}</strong>'
+        else:
+            rendered = linked(line)
+        lines.append(re.sub(r"\[(?:UNSUPPORTED[^\]\n<]*|UNVERIFIED CITATION)\]",
+                            r'<strong class="bad">\g<0></strong>', rendered))
+    return "<pre>" + "\n".join(lines) + "</pre>"
+
+
+def unsupported_finding(finding):
+    return any(issue["check"] in {"INVALID_CITATION", "NO_CITATION", "NUMBER_WITHOUT_SOURCE",
+                                  "CITATION_PASSAGE_MISMATCH", "CLAIM_FIELD_ABSENT"}
+               for issue in finding["issues"])
+
+
+def findings_html(findings, linked):
+    labels = {"DIRECT": "Direct scientific evidence", "DERIVED": "Derived inference",
+              "ASSUMPTION": "Explicit assumption", "HYPOTHESIS": "Proposed hypothesis"}
+    rows = []
+    for f in findings:
+        label = ('<strong class="bad">Unsupported</strong>' if unsupported_finding(f)
+                 else e(labels.get(f["kind"], f["kind"])))
+        rows.append(f'<tr><td>{label}</td><td>{linked(f["text"])}</td>'
+                    f'<td>{e("; ".join(i["check"] for i in f["issues"]) or "—")}</td></tr>')
+    return ('<h3>Findings and verification</h3><table><thead><tr><th>Label</th>'
+            '<th>Statement</th><th>Checked issues</th></tr></thead>'
+            f'<tbody>{"".join(rows)}</tbody></table>')
 
 
 def reason_html(db, result, question):
@@ -560,10 +610,11 @@ def reason_html(db, result, question):
                            'it took the standard answer path.</p>', 1)
     evidence = result["evidence"]
     index = {ev.key: i for i, ev in enumerate(evidence)}
-    titled = {r[0]: r[1] for r in paper_rows(db)}
+    titled = paper_titles(db)
     ver = result.get("verification") or {}
     counts = ver.get("counts") or {}
     plan = result.get("plan") or {}
+    findings = ver.get("findings") or []
 
     def linked(text):
         return kg.CITATION.sub(
@@ -579,6 +630,12 @@ def reason_html(db, result, question):
            f'{counts.get("invalid_citations", 0)} unverified citations · '
            f'{counts.get("flagged", 0)} flagged finding(s).</p>'
            f'<p class="note">{usage_html(result)}</p>']
+    if result["status"] == "INSUFFICIENT":
+        out.append(f'<p class="banner warn">Insufficient evidence: {e(result["detail"])}. '
+                   "The graph has no passage that addresses this question, so nothing about "
+                   "its subject is asserted.</p>")
+    else:
+        out.append('<h3>Final answer</h3>' + scientific_answer(result["answer"] or "", linked, findings))
     if plan:
         items = "".join(
             f'<li><b>{e(field)}:</b> {e("; ".join(plan.get(field) or []))}</li>'
@@ -602,24 +659,9 @@ def reason_html(db, result, question):
                    'measurement.</p><table><thead><tr><th>Quantity</th><th>Expression</th>'
                    '<th>Result</th><th>Assumption</th><th>Kind</th></tr></thead>'
                    f'<tbody>{rows}</tbody></table>')
-    if result["status"] == "INSUFFICIENT":
-        out.append(f'<p class="banner warn">Insufficient evidence: {e(result["detail"])}. '
-                   "The graph has no passage that addresses this question, so nothing about "
-                   "its subject is asserted.</p>")
-    else:
-        out.append(f'<h3>Final answer</h3><pre>{linked(result["answer"] or "")}</pre>')
-    findings = ver.get("findings") or []
     if findings:
-        labels = {"DIRECT": "Direct scientific evidence", "DERIVED": "Derived inference",
-                  "ASSUMPTION": "Explicit assumption", "HYPOTHESIS": "Proposed hypothesis"}
-        rows = "".join(
-            f'<tr><td>{e(labels.get(f["kind"], f["kind"]))}</td><td>{linked(f["text"])}</td>'
-            f'<td>{e("; ".join(i["check"] for i in f["issues"]) or "—")}</td></tr>'
-            for f in findings)
-        out.append('<h3>Findings and verification</h3><table><thead><tr><th>Label</th>'
-                   '<th>Statement</th><th>Checked issues</th></tr></thead>'
-                   f'<tbody>{rows}</tbody></table>'
-                   '<p class="note">A finding that passes every check is not thereby confirmed: '
+        out.append(findings_html(findings, linked))
+        out.append('<p class="note">A finding that passes every check is not thereby confirmed: '
                    'the checks prove citation offsets, numbers and names are present in the '
                    'cited evidence; they cannot prove entailment, and the model call is not an '
                    'independent scientific validation.</p>')
@@ -636,24 +678,24 @@ def reason_html(db, result, question):
                    'inside the bibliography is reported, never used as a fact.</p>'
                    f'<table><thead><tr><th>Span</th><th>Check</th></tr></thead>'
                    f'<tbody>{rows}</tbody></table>')
-    out.append(f'<h3>Evidence ({len(evidence)} passages, exact canonical offsets)</h3>')
+    out.append(f'<details id="evidence" open><summary>Evidence ({len(evidence)} passages)</summary>')
     for i, ev in enumerate(evidence):
-        cited = any((ev.paper_id, ev.start, ev.end) in f["citations"] for f in findings)
+        cited = ev.cite() in (result["answer"] or "") or any(ev.key in f["citations"] for f in findings)
         out.append(
             f'<div class="card" id="ev{i}"><div class="meta"><code>{e(ev.paper_id)}</code> · '
-            f'{e(titled.get(ev.paper_id, "")[:110])}'
-            + ('<span class="badge">cited by a finding</span>' if cited
+            f'{e(titled.get(ev.paper_id, ""))}'
+            + ('<span class="badge">cited</span>' if cited
                else '<span class="badge">retrieved · not cited</span>')
             + f'<br>canonical offsets <b>{ev.start}–{ev.end}</b> · region '
             f'<b>{e(ev.region or "body")}</b> · retrieved as <code>{e(ev.source)}</code></div>'
-            f'<pre>{e(ev.text.strip())}</pre></div>')
-    out.append("</section>")
+            f'<pre>\n{e(ev.text)}</pre></div>')
+    out.append("</details></section>")
     return "".join(out)
 
 
 def solve_evidence(db, record):
     """Full canonical evidence for a solve record's cited spans, plus paper titles."""
-    titled = {r[0]: r[1] for r in paper_rows(db)}
+    titled = paper_titles(db)
     texts = {}
     out, seen = [], set()
     sources = list(((record.get("final") or {}).get("evidence") or [])
@@ -694,6 +736,7 @@ def solve_acquisition_html(db, results, question):
         '<p class="note">Runs the existing solve loop again over the updated graph. Newly '
         'integrated text evidence is searchable immediately; claim extraction may still be '
         'queued in the background worker.</p></form>')
+    titles = paper_titles(db)
     for result in results:
         arxiv_id = result.get("arxiv_id", "")
         state = result.get("state", "")
@@ -707,12 +750,11 @@ def solve_acquisition_html(db, results, question):
                    f'<span class="badge {"ok" if state == "integrated" else "bad" if state == "failed" else ""}">'
                    f'{e(state)}</span>')
         if row:
-            out.append(f'<br>{e(row["title"][:160])} · licence: '
+            out.append(f'<br>{e(row["title"] or arxiv_id)} · licence: '
                        f'{e(row["license"] or "not stated")} · reason: {e(row["reason"] or "")}')
         elif isinstance(result.get("detail"), str):
             out.append(f'<br><span class="detail">{e(result["detail"][:300])}</span>')
         if paper:
-            p = db.execute("SELECT title, chars FROM papers WHERE paper_id=?", (paper,)).fetchone()
             mentions, relations = db.execute(
                 "SELECT (SELECT count(*) FROM mentions WHERE paper_id=?),"
                 " (SELECT count(*) FROM relations WHERE paper_id=?)", (paper, paper)).fetchone()
@@ -734,7 +776,7 @@ def solve_acquisition_html(db, results, question):
             partial = (run_status != "COMPLETE") or pending > 0
             label = ("Partial enrichment" if partial else "Completed enrichment")
             out.append(
-                f'<br><code>{e(paper)}</code> · {e((p[0] if p else "")[:100])}<br>'
+                f'<br><code>{e(paper)}</code> · {e(titles.get(paper, ""))}<br>'
                 f'<b>{label}</b> — full-text index: <b>{searchable}</b> passages searchable now; '
                 f'semantic index: <b>{indexed}</b> vectors'
                 + (f' ({pending} still pending)' if pending else "") + '.<br>'
@@ -748,8 +790,7 @@ def solve_acquisition_html(db, results, question):
             if partial:
                 out.append(
                     '<p class="note">Text evidence and citations from this paper are available '
-                    'now. Claim extraction and/or semantic indexing is still pending; run '
-                    '<code>python3 kg.py claims-run</code> or use the paper\'s processing '
+                    'now. Claim extraction and/or semantic indexing is still pending; use the paper’s processing '
                     'controls to continue. Claim extraction is not required before using the '
                     'text evidence.</p>')
         out.append("</div>")
@@ -780,6 +821,7 @@ def solve_html(db, record, question):
         return kg.CITATION.sub(repl, e(text))
 
     ver = final.get("verification") or {}
+    findings = ver.get("findings") or []
     counts = ver.get("counts") or {}
     limitations = final.get("limitations") or []
     out = [f'<section id="answer"><h2>Solve — interactive knowledge expansion</h2>'
@@ -809,7 +851,7 @@ def solve_html(db, record, question):
         out.append('<p class="banner warn">Insufficient evidence for a grounded answer: no '
                    'passage or calculation supports this question. Nothing is asserted.</p>')
     else:
-        out.append(f'<h3>Evidence-grounded answer</h3><pre>{linked(answer_text)}</pre>')
+        out.append('<h3>Evidence-grounded answer</h3>' + scientific_answer(answer_text, linked, findings))
         if counts:
             out.append('<p class="note">A validated citation proves the cited characters exist '
                        'in the retrieved passage; it does not prove entailment. '
@@ -823,31 +865,24 @@ def solve_html(db, record, question):
         out.append('<h3>Calculations</h3><table><thead><tr><th>Quantity</th>'
                    '<th>Expression</th><th>Result</th><th>Assumption</th><th>Kind</th></tr>'
                    f'</thead><tbody>{rows}</tbody></table>')
-    findings = ver.get("findings") or []
     if findings:
-        labels = {"DIRECT": "Direct scientific evidence", "DERIVED": "Derived inference",
-                  "ASSUMPTION": "Explicit assumption", "HYPOTHESIS": "Proposed hypothesis"}
-        rows = "".join(
-            f'<tr><td>{e(labels.get(f["kind"], f["kind"]))}</td><td>{linked(f["text"])}</td>'
-            f'<td>{e("; ".join(i["check"] for i in f["issues"]) or "—")}</td></tr>'
-            for f in findings)
-        out.append('<h3>Findings and verification</h3><table><thead><tr><th>Label</th>'
-                   '<th>Statement</th><th>Checked issues</th></tr></thead>'
-                   f'<tbody>{rows}</tbody></table>')
+        out.append(findings_html(findings, linked))
     # Existing supporting evidence.
-    out.append(f'<h3>Supporting evidence ({len(evidence)} passages, exact canonical offsets)</h3>')
+    out.append(f'<details id="evidence" open><summary>Supporting evidence ({len(evidence)} passages)</summary>')
     if not evidence:
         out.append('<p>No passage was retrieved.</p>')
     cited = set(valid_answer)
+    cited.update(tuple(key) for f in findings for key in f.get("citations", []))
     for i, ev in enumerate(evidence):
         badge = ('<span class="badge">cited</span>' if (ev["paper_id"], ev["start"], ev["end"])
                  in cited else '<span class="badge">retrieved · not cited</span>')
         out.append(
             f'<div class="card" id="sev{i}"><div class="meta"><code>{e(ev["paper_id"])}</code> · '
-            f'{e(ev["title"][:110])}{badge}<br>canonical offsets <b>{ev["start"]}–{ev["end"]}</b>'
+            f'{e(ev["title"])}{badge}<br>canonical offsets <b>{ev["start"]}–{ev["end"]}</b>'
             + (f' · retrieved as <code>{e(ev["source"])}</code> · via <b>{e(ev["via"])}</b>'
                if ev["via"] else "") +
-            f'<pre>{e(ev["text"].strip())}</pre></div>')
+            f'</div><pre>\n{e(ev["text"])}</pre></div>')
+    out.append("</details>")
     # Knowledge gaps and classifications.
     gaps = record.get("gaps") or []
     out.append(f'<h3>Identified knowledge gaps ({len(gaps)})</h3>')
@@ -953,7 +988,7 @@ def search_html(db, query):
         out.append(f'<p class="banner warn">No entity matches “{e(query)}”. Entity search '
                    "covers surfaces the extractor stored, not free text.</p></section>")
         return "".join(out)
-    titled = {r[0]: r[1] for r in paper_rows(db)}
+    titled = paper_titles(db)
     for entity_id, norm, typ in rows:
         mentions, papers = db.execute(
             "SELECT count(*), count(DISTINCT paper_id) FROM mentions WHERE entity_id=?",
@@ -969,7 +1004,7 @@ def search_html(db, query):
                 "SELECT paper_id, count(*) FROM mentions WHERE entity_id=?"
                 " GROUP BY paper_id ORDER BY paper_id", (entity_id,)):
             out.append(f'<div class="meta">paper <code>{e(paper)}</code> '
-                       f'{e(titled.get(paper, "")[:80])} — {count} mentions</div>')
+                       f'{e(titled.get(paper, ""))} — {count} mentions</div>')
         links = db.execute(
             "SELECT r.predicate, se.norm_surface, se.type, oe.norm_surface, oe.type,"
             " r.paper_id, r.evidence_start, r.evidence_end, r.evidence_text,"
@@ -998,7 +1033,7 @@ def search_html(db, query):
                 f'<a href="/search?q={e(quote(kg.norm_surface(other)))}">explore {e(other)}</a>'
                 f' [{e(other_type)}]'
                 + (f'<br>semantic check: <code>{e(detail)}</code>' if detail else "")
-                + f'</div><pre>{e(text.strip())}</pre></div>')
+                + f'</div><pre>{e(text)}</pre></div>')
         out.append("</div>")
         out.extend(claim_cards(db, entity_id=entity_id, titled=titled))
     out.append('<p class="note">Explore further with the entity links above; every edge is '
@@ -1037,23 +1072,22 @@ def claim_card(claim, titled, anchor=None, cite=None):
     rows = "".join(f"<tr><th scope='row'>{e(k)}</th><td>{e(v)}</td></tr>"
                    for k, v in fields if v)
     paper, start, end = claim["paper_id"], claim["evidence_start"], claim["evidence_end"]
-    span = f'<a href="{anchor}">{start}–{end}</a>' if anchor else f"{start}–{end}"
     return (
         f'<div class="card claim">'
         f'<div class="meta"><b>{e(claim["subject"])}</b> — {e(claim["predicate"])}'
         f'<span class="badge">{e(claim["role"])}</span>'
         f'<span class="badge">{e(claim["status"])}</span><br>'
-        f'<code>{e(paper)}</code> · {e(titled.get(paper, "")[:80])}<br>'
-        f'canonical offsets <b>{span}</b> · model <code>{e(claim["extraction_model"])}</code>'
+        f'<code>{e(paper)}</code> · {e(titled.get(paper, ""))}<br>'
+        f'canonical offsets <b>{start}–{end}</b> · model <code>{e(claim["extraction_model"])}</code>'
         f' · source chunk {claim["chunk_index"]}'
-        + (f' · cite <a class="cite">{e(cite)}</a>' if cite else "") + "</div>"
+        + (f' · cite <a class="cite" href="{anchor}">{e(cite)}</a>' if cite else "") + "</div>"
         + (f"<table><tbody>{rows}</tbody></table>" if rows else "")
-        + f'<pre>{e(SQUASH.sub(" ", claim["evidence_text"]).strip())}</pre></div>')
+        + f'<pre>\n{e(claim["evidence_text"])}</pre></div>')
 
 
 def claim_cards(db, entity_id=None, paper_id=None, titled=None, limit=40):
     """Stored claims for an entity or a paper. Extracted, not confirmed: the status says so."""
-    titled = titled or {r[0]: r[1] for r in paper_rows(db)}
+    titled = titled or paper_titles(db)
     where, args = ("subject_entity_id=? OR object_entity_id=?", (entity_id, entity_id)) \
         if entity_id else ("paper_id=?", (paper_id,))
     rows = db.execute(f"SELECT {','.join(kg.CLAIM_COLUMNS)}, subject_entity_id,"
@@ -1075,7 +1109,7 @@ def claim_cards(db, entity_id=None, paper_id=None, titled=None, limit=40):
 
 def claims_html(db, paper=None, query=None):
     """Claims view: a paper's extracted claims, or the claims answering a question."""
-    titled = {r[0]: r[1] for r in paper_rows(db)}
+    titled = paper_titles(db)
     runs = {r[0]: r for r in db.execute(
         "SELECT paper_id, status, model, done, total, claims, rejected, detail, finished_at"
         " FROM claim_runs")}
@@ -1107,13 +1141,13 @@ def claims_html(db, paper=None, query=None):
         out.append(claim_card(row, titled))
     out.append('<h3>Extraction state</h3>'
                '<p class="note">Pause and resume change queue state only. Chunks are processed '
-               "by the extraction worker (<code>python3 kg.py claims-run</code>) or by "
+               "by the extraction worker or by "
                "<b>Extract next chunk</b>, the same bounded unit the worker runs.</p>")
     for (pid, title, chars, extraction, status, ingested, has_pdf,
          mentions, relations, claims, run_status, done, total, rejected, detail) in paper_rows(db):
         out.append(
             f'<div class="card"><div class="meta"><code>{e(pid)}</code> · '
-            f'{e(title[:70])} · {claims} claims stored<br>'
+            f'{e(title)} · {claims} claims stored<br>'
             f'{run_cell(pid, run_status, done, total, rejected, detail)}'
             f' <a href="/claims?paper={e(quote(pid))}">show claims</a></div></div>')
     out.append("</section>")
@@ -1179,7 +1213,7 @@ def discovery_html(db, banner=None, topic=""):
         level, licence_detail = kg.license_state(r["license"])
         action = ""
         if r["state"] in ("discovered", "failed", "duplicate"):
-            action = (f'<form method="post" action="/discover" style="display:inline">'
+            action = ('<form method="post" action="/discover" enctype="multipart/form-data" style="display:inline">'
                       f'<input type="hidden" name="action" value="select">'
                       f'<input type="hidden" name="paper" value="{e(r["arxiv_id"])}">'
                       f'<button type="submit">Select</button></form>')
@@ -1188,13 +1222,13 @@ def discovery_html(db, banner=None, topic=""):
         elif r["state"] == "integrated":
             action = f'<a href="/claims?paper={e(quote(r["paper_id"] or ""))}">claims</a>'
         table.append(
-            f'<tr><td><b>{e(r["title"][:120])}</b><br>'
+            f'<tr><td><b>{e(r["title"] or r["arxiv_id"])}</b><br>'
             f'<code>arXiv:{e(r["arxiv_id"])}v{r["version"] or "?"}</code> · '
             f'{e(", ".join(r["authors"][:4]))}{" et al." if len(r["authors"]) > 4 else ""} · '
             f'{e((r["published"] or "")[:10])}'
             + (f' · DOI <code>{e(r["doi"])}</code>' if r["doi"] else "")
-            + f'<details><summary class="cite">abstract</summary><pre>{e(r["abstract"][:1600])}'
-            f'</pre></details>'
+            + (f'<details><summary class="cite">abstract</summary><pre>{e(r["abstract"][:1600])}'
+               '</pre></details>' if r["abstract"] else "")
             + (f'<div class="detail">reason: {e(r["reason"] or "")}</div>'
                if r["reason"] else "") + '</td>'
             f'<td>{score}</td>'
@@ -1206,7 +1240,7 @@ def discovery_html(db, banner=None, topic=""):
             f'<td>{action}</td></tr>')
     table.append("</tbody></table>")
     out.extend(table)
-    selected = counts.get("selected", 0)
+    selected = counts["selected"] + counts["downloaded"]
     out.append(
         '<form method="post" action="/discover" enctype="multipart/form-data" '
         'data-pending="Downloading and integrating selected publications with the local GLiNER2">'
@@ -1216,8 +1250,8 @@ def discovery_html(db, banner=None, topic=""):
         + '</select></label>'
         '<label><input type="checkbox" name="allow_restricted" value="1"> '
         "also download licences that grant no reuse</label>"
-        f'<button type="submit"{" disabled" if not selected else ""}>'
-        f"Integrate {min(selected, 5)} selected</button>"
+        f'<button type="submit" data-selected="{selected}"{" disabled" if not selected else ""}>'
+        f"Integrate selected ({selected} queued)</button>"
         '<p class="note">Bounded and sequential: each publication is downloaded, validated '
         "(header, size), then integrated by the existing <code>ingest_pdf</code> pipeline — "
         "PDF hash, duplicate refusal, canonical text, GLiNER2 offsets, full-text index, one "
@@ -1259,8 +1293,14 @@ class App(BaseHTTPRequestHandler):
             raise ValueError("request body too large")
         return self.rfile.read(length)
 
-    def _render(self, db, banner=None, extra="", status=200, discovery=False, topic=""):
-        self._send(status, page_html(self.config["db"], db, banner, extra, discovery, topic))
+    def _render(self, db, banner=None, extra="", status=200, discovery=False, topic="",
+                question="", mode="standard", backend=None):
+        view = {"/search": "entities", "/claims": "claims", "/ingest": "papers",
+                "/index": "stats", "/discover": "discovery"}.get(urlsplit(self.path).path, "ask")
+        if topic:
+            view = "discovery"
+        self._send(status, page_html(self.config["db"], db, banner, extra, discovery, topic,
+                                     view, question, mode, backend))
 
     def _missing(self):
         """A typo in --db must not silently create an empty graph."""
@@ -1429,7 +1469,7 @@ class App(BaseHTTPRequestHandler):
                 banner = ("ok", f"Embedded {result['embedded']} passages with "
                                 f"<code>{e(str(result['model']))}</code>; "
                                 f"{result['remaining']} still pending.")
-            return self._render(db, banner, stats_html(db))
+            return self._render(db, banner)
         finally:
             db.close()
 
@@ -1605,7 +1645,8 @@ class App(BaseHTTPRequestHandler):
                     extra = solve_html(db, record, question)
                 finally:
                     SOLVE_LOCK.release()
-                return self._render(db, banner, extra, status=503 if banner else 200)
+                return self._render(db, banner, extra, status=503 if banner else 200,
+                                    question=question, mode=mode, backend=backend)
             try:
                 if mode == "reason":
                     if backend == "cloud" and prepared is None:
@@ -1643,9 +1684,10 @@ class App(BaseHTTPRequestHandler):
                                  "still shows what the graph has.")
             if result.get("backend") == "cloud":
                 CLOUD_PENDING.pop((question, mode), None)
-            extra = (reason_html(db, result, question) if mode == "reason"
+            extra = (reason_html(db, result, question) if mode == "reason" and not banner
                      else answer_html(db, result, question))
-            return self._render(db, banner, extra, status=503 if banner else 200)
+            return self._render(db, banner, extra, status=503 if banner else 200,
+                                question=question, mode=mode, backend=backend)
         finally:
             db.close()
 

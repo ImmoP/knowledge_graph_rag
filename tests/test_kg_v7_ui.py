@@ -77,6 +77,24 @@ def test_a_paper_is_listed_and_searchable_before_its_claims_exist(tmp_path, monk
         httpd.server_close()
 
 
+def test_library_and_evidence_use_verified_titles_and_dates(tmp_path, monkeypatch):
+    build(tmp_path, monkeypatch)
+    db = kg.connect(tmp_path / "kg.sqlite3")
+    db.execute("UPDATE papers SET title='Published in a journal', ingested_at='unknown'")
+    title = "A verified title: " + "Long publication subtitle " * 5 + "and conclusion"
+    db.execute("INSERT INTO acquisitions (arxiv_id, paper_id, title, state, discovered_at, updated_at)"
+               " VALUES ('2301.00001','P',?,'integrated','2025','2025')", (title,))
+    library = ui.papers_html(ui.paper_rows(db))
+    assert title in library and "Date unavailable" in library and "2025" not in library
+    ev = kg.Evidence("P", 0, 7, "  A\n B ", "sentence")
+    page = ui.answer_html(db, {"status": "OK", "evidence": [ev], "answer": ev.cite()}, "q")
+    assert title in page and ev.text in page
+    db.execute("UPDATE acquisitions SET state='downloaded', paper_id=NULL")
+    assert 'data-selected="1">' in ui.discovery_html(db)
+    assert "<strong>P</strong>" in ui.papers_html(ui.paper_rows(db))
+    db.close()
+
+
 def test_the_controls_move_the_queue_and_nothing_else(tmp_path, monkeypatch):
     build(tmp_path, monkeypatch)
     httpd, base = serve(tmp_path / "kg.sqlite3")
@@ -121,7 +139,7 @@ def test_progress_is_reported_per_paper_and_for_the_whole_corpus(tmp_path, monke
         _, page = request(base + "/")
         assert "Corpus enrichment" in page
         assert "1 of 2 chunks processed (50%)" in page
-        assert re.search(r"<b>PENDING</b> 1/2 chunks", page)
+        assert re.search(r"PENDING</b> 1/2 chunks · 0 rejected", page)
         _, page = request(base + "/claims?paper=P")
         assert "1/2 chunks" in page and "Extract next chunk" in page
     finally:

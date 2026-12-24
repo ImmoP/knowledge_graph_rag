@@ -22,6 +22,34 @@ Each paper is integrated incrementally, linked to what the graph already holds, 
 searchable immediately. Adding knowledge never retrains or replaces the language model; the
 model only reads the growing store.
 
+## Research Workspace
+
+Start with **Paper library → Add a paper** to upload a PDF, or search arXiv in **Discovery**.
+You can ask questions as soon as a paper is indexed. The library shows how many chunks the
+claim extractor has processed and how many claims it rejected. Sort by title, integration
+date or claim count. If the interface can't verify a title, it shows the paper ID.
+
+In **Research**, choose **Fast** for a direct answer from the local model. **Reasoning**
+breaks complex questions into parts and separates evidence from inferences, assumptions
+and calculations. **Solve** also identifies gaps and suggests papers. You decide which
+papers to acquire.
+
+Select a numbered citation to read the passage and its character offsets in the **Evidence
+inspector**. On a wide screen the inspector sits beside the answer. On a phone it follows
+the answer. **Back to citation** returns you to the sentence you were checking.
+
+![Desktop Reasoning answer comparing shade temperatures, with cited passages alongside it](docs/screenshots/research.png)
+
+<img src="docs/screenshots/mobile.png" width="360" alt="Mobile Research workspace in dark mode with the mode selector and recent papers">
+
+The screenshots use fictional papers and measurements. Model responses came from offline
+fixtures, not live inference.
+
+Use **Entities** to find related papers and **Claims** to inspect extracted statements.
+**Processing & stats** shows queue progress across the library. Open **System** from the
+header to see which services are unavailable. The workspace follows your device's light
+or dark theme.
+
 ## Overview
 
 The engine provides three capabilities over one SQLite database and one code path:
@@ -123,7 +151,7 @@ for approved cloud reasoning. Embeddings run in a local child process (`embed.py
 | File | Responsibility |
 |---|---|
 | `kg.py` | The engine: schema, ingestion, retrieval, claims, reasoning, CLI (standard library only) |
-| `ui.py` | Browser interface over `kg.py`; no second backend, no new schema |
+| `ui.py`, `ui.css`, `ui.js` | Browser workspace over `kg.py`; keep all three files together |
 | `gliner_server.py` | Local CPU GLiNER2 extractor behind `POST /extract` |
 | `embed.py` | Embedding child process (`stdin`/`stdout` JSON lines), isolated from the engine |
 
@@ -247,8 +275,8 @@ A hash approves only the payload it hashes. If local planning produces a differe
 example after generating a new plan, the command refuses, prints the new payload and requires
 approval again; nothing is sent.
 
-The UI selector is **Reasoning backend: Local / Cloud** on the Ask form (applies to Reasoning
-and Solve modes). Local mode works with no cloud credentials configured.
+In **Research**, choose **Reasoning** or **Solve**, set **Backend** to **Cloud** and select
+**Prepare for review**. Fast always runs locally. Local mode needs no cloud credentials.
 
 ## Installation and Requirements
 
@@ -362,8 +390,8 @@ python3 kg.py solve "Develop a strategy for running a 4B model on a 6 GB GPU" --
 python3 kg.py solve "Develop a strategy for running a 4B model on a 6 GB GPU" --acquire-id 2412.06198 --acquire 1
 python3 kg.py config
 
-# the same solve loop is available in the web interface: Mode → Solve
-python3 ui.py            # then Ask with Mode=Solve; inspect recommendations and approve papers explicitly
+# In Research, choose Solve to review recommendations and approve papers individually.
+python3 ui.py
 
 # maintenance
 python3 kg.py backup /path/to/backup-$(date +%Y%m%d).sqlite3
